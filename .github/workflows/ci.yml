@@ -84,7 +84,22 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses bans advisories
+          command: check licenses bans
+
+  # A yank or an advisory lands on crates no PR touched: the nightly run
+  # reports it, and it blocks no unrelated change.
+  advisories:
+    # By hand too, unless the run asks for one VM lane only.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "checks"]'), inputs.lane))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
 
   build:
     needs: changes
@@ -348,7 +363,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, lint, build, envtest, image, vm-disk, host-suite, two-node]
+    needs: [changes, lint, advisories, build, envtest, image, vm-disk, host-suite, two-node]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

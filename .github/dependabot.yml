@@ -7,6 +7,10 @@ updates:
     # A hijacked release is usually yanked within days; skip the fresh ones.
     cooldown:
       default-days: 7
+    # Transitive crates too: a yanked one fails the nightly advisories
+    # check, and nothing else would move it.
+    allow:
+      - dependency-type: all
     ignore:
       # ahash, under kube-runtime, sets the getrandom major; another is a duplicate.
       - dependency-name: getrandom
