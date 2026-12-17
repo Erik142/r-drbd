@@ -2,6 +2,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   schedule:
     - cron: "23 3 * * *"
@@ -40,8 +41,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      # Without a base, as on main, every lane runs: the public tree test
-      # then still sees a docs-only change once it merges.
+      # Without a base, as on main or a tag, every lane runs.
       - id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
@@ -84,11 +84,26 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses bans advisories
+          command: check licenses bans
 
+  # A yank or an advisory lands on crates no PR touched: the nightly run
+  # reports it, and it blocks no unrelated change.
+  advisories:
+    # By hand too, unless the run asks for one VM lane only.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "checks"]'), inputs.lane))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
+  # On every change, docs-only too: the unit tests hold the public tree
+  # test, which reads every tracked file.
   build:
-    needs: changes
-    if: needs.changes.outputs.checks == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -108,7 +123,8 @@ jobs:
         run: cargo nextest run --workspace --locked --profile ci-unit
 
   envtest:
-    needs: build
+    needs: [changes, build]
+    if: needs.changes.outputs.checks == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -183,7 +199,8 @@ jobs:
           path: ${{ runner.temp }}/host-test/host-test
           retention-days: 3
       - uses: docker/setup-buildx-action@v4
-      # Same caches as image.yml, which says why.
+      # The Containerfile's cargo cache mounts live in the builder, which
+      # dies with the runner: the dance moves them through actions/cache.
       - id: cargo
         uses: actions/cache@v6
         with:
@@ -198,12 +215,17 @@ jobs:
               "${{ runner.temp }}/cargo-cache/target": "/src/target"
             }
           skip-extraction: ${{ steps.cargo.outputs.cache-hit }}
+          # Out of the build context.
           scratch-dir: ${{ runner.temp }}/dance
       - uses: docker/build-push-action@v7
         with:
           context: .
           file: Containerfile
           tags: localhost/r-drbd:ci
+          # The source label links the published package to this repository.
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=oci,dest=${{ runner.temp }}/r-drbd.tar
           cache-from: type=gha,scope=image
           cache-to: type=gha,scope=image,mode=max
@@ -348,7 +370,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, lint, build, envtest, image, vm-disk, host-suite, two-node]
+    needs: [changes, lint, advisories, build, envtest, image, vm-disk, host-suite, two-node]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -361,4 +383,36 @@ jobs:
               success | skipped) ;;
               *) exit 1 ;;
             esac
+          done
+
+  # Main and release tags ship the archive the lanes ran, once every lane
+  # passed: the image is never rebuilt on the way out.
+  publish:
+    needs: ci-ok
+    # Named status: a lane skipped upstream would skip this job as well.
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.ci-ok.result == 'success' }}
+    # Its image carries skopeo.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: r-drbd-image
+          path: ${{ runner.temp }}/in
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ghcr.io/${{ github.repository_owner }}/r-drbd
+        run: |
+          skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          tags="sha-${GITHUB_SHA::7}"
+          case $GITHUB_REF in
+            refs/heads/main) tags="$tags latest" ;;
+            refs/tags/*) tags="$tags $GITHUB_REF_NAME" ;;
+          esac
+          # --all: the index as built, attestation included, digest unchanged.
+          for tag in $tags; do
+            skopeo copy --all "oci-archive:$RUNNER_TEMP/in/r-drbd.tar" "docker://$REPO:$tag"
           done
