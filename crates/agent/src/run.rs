@@ -33,6 +33,8 @@ pub struct Config {
     /// Prepended to every external command but drbd-utils, e.g. `[/proc/self/exe,
     /// host-exec, <ns>, --]` to run tools in the host mount namespace.
     pub host_exec_prefix: Option<Vec<String>>,
+    /// Host commands that run from the image instead of through the prefix.
+    pub image_tools: Vec<String>,
     /// This agent's pod, read at shutdown on hosts without systemd.
     pub pod: Option<String>,
 }
@@ -121,7 +123,9 @@ pub async fn run(cfg: Config) -> Result<(), Error> {
     let signals = Signals::install()?;
     prepare_host(&cfg.res_dir, Path::new(DRBD_CONF_DIR))?;
     let (client, watch_client) = clients().await?;
-    let runner = Arc::new(TokioExec::new(cfg.host_exec_prefix.clone()));
+    let runner = Arc::new(
+        TokioExec::new(cfg.host_exec_prefix.clone()).with_image_tools(cfg.image_tools.clone()),
+    );
     let exec: Arc<dyn Exec> = runner.clone();
     let (tools, restart) = probe_tools(&exec, &client, &cfg.node).await;
     // Spawned: the first heartbeat never waits on systemctl.
@@ -794,6 +798,7 @@ mod tests {
             csi_endpoint: "/nonexistent/csi.sock".into(),
             res_dir: PathBuf::from("/nonexistent"),
             host_exec_prefix: None,
+            image_tools: Vec::new(),
             pod: None,
         });
         assert_send(&fut);

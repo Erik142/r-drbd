@@ -66,6 +66,8 @@ pub fn host_exec_prefix(exe: &str, ns: &str) -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct TokioExec {
     prefix: Vec<String>,
+    /// Commands run from the image besides [`IMAGE_TOOLS`].
+    image_tools: Vec<String>,
     /// Count of `Finish` processes still running.
     finishing: Arc<tokio::sync::watch::Sender<usize>>,
 }
@@ -92,8 +94,16 @@ impl TokioExec {
     pub fn new(prefix: Option<Vec<String>>) -> Self {
         Self {
             prefix: prefix.unwrap_or_default(),
+            image_tools: Vec::new(),
             finishing: Arc::new(tokio::sync::watch::channel(0).0),
         }
+    }
+
+    /// Runs `tools` from the image too, for hosts that lack them (Talos).
+    #[must_use]
+    pub fn with_image_tools(mut self, tools: Vec<String>) -> Self {
+        self.image_tools = tools;
+        self
     }
 
     async fn finish(&self, cmd: Spawn, wait: Duration) -> Result<Output, ExecError> {
@@ -139,11 +149,12 @@ impl Exec for TokioExec {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty argv"),
             ));
         };
-        let prefix = if IMAGE_TOOLS.contains(&program.as_str()) {
-            &[][..]
-        } else {
-            &self.prefix[..]
-        };
+        let prefix =
+            if IMAGE_TOOLS.contains(&program.as_str()) || self.image_tools.contains(&program) {
+                &[][..]
+            } else {
+                &self.prefix[..]
+            };
         let (spawn_program, spawn_args) = match prefix.split_first() {
             Some((first, rest)) => (first.clone(), [rest, argv].concat()),
             None => (program, argv[1..].to_vec()),
@@ -592,6 +603,16 @@ mod tests {
             host_exec_prefix("/r-drbd", "/proc/1/ns"),
             ["/r-drbd", "host-exec", "/proc/1/ns", "--"]
         );
+    }
+
+    #[tokio::test]
+    async fn listed_image_tools_skip_the_host_prefix() {
+        let x = TokioExec::new(Some(argv(&["echo", "PREFIX"])))
+            .with_image_tools(vec!["true".to_owned()]);
+        let image = x.run(&argv(&["true"]), DEFAULT_TIMEOUT).await.unwrap();
+        assert_eq!(image.stdout, "");
+        let host = x.run(&argv(&["false"]), DEFAULT_TIMEOUT).await.unwrap();
+        assert_eq!(host.stdout, "PREFIX false\n");
     }
 
     #[tokio::test]

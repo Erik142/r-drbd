@@ -1,0 +1,28 @@
+# Talos Linux: read-only /etc, and no blkid, wipefs, mount or findmnt on the
+# host. Needs the image built with --target talos. See docs/talos.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+# No build of this image is published: push your own and set an immutable tag,
+# base pulls IfNotPresent.
+images:
+  - name: ghcr.io/epheo/r-drbd
+    newName: ghcr.io/erik142/r-drbd
+    newTag: talos
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata: {name: r-drbd-agent, namespace: r-drbd-system}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: agent
+                volumeMounts:
+                  # mount runs in the container and must reach the host.
+                  - {name: kubelet-dir, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional}
+            volumes:
+              - name: drbd-d
+                hostPath: {path: /var/lib/r-drbd-etc, type: DirectoryOrCreate}

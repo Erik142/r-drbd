@@ -36,6 +36,9 @@ enum Role {
         /// Read at shutdown on hosts without systemd.
         #[arg(long, env = "POD_NAME")]
         pod: Option<String>,
+        /// Commands to run from the image on hosts that lack them.
+        #[arg(long, env = "R_DRBD_IMAGE_TOOLS", value_delimiter = ',')]
+        image_tools: Vec<String>,
     },
     /// Print the CRDs as a JSON List for kubectl apply.
     Crds,
@@ -137,12 +140,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 namespace,
                 res_dir,
                 pod,
+                image_tools,
             } => agent::run(agent::Config {
                 node,
                 namespace,
                 csi_endpoint,
                 res_dir,
                 host_exec_prefix: host_exec_prefix(),
+                image_tools,
                 pod,
             })
             .await
