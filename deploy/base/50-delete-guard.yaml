@@ -1,0 +1,32 @@
+# Deleting a Volume destroys its data, and its PVC and PV stay behind. Only the
+# controller may do it, on the CSI DeleteVolume that follows the PV's deletion.
+# To delete one by hand: kubectl annotate volumes.r-drbd.io NAME r-drbd.io/allow-delete=true
+# The expression names the controller's ServiceAccount, which kustomize does not
+# rewrite: an overlay that renames it or its namespace must patch this too.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: r-drbd-volume-delete
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["r-drbd.io"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["volumes"]
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:r-drbd-system:r-drbd-controller' ||
+        oldObject.metadata.?annotations[?'r-drbd.io/allow-delete'].orValue('') == 'true'
+      message: >-
+        deleting a Volume destroys its data: delete the PVC instead, or annotate the
+        Volume with r-drbd.io/allow-delete=true first
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: r-drbd-volume-delete
+spec:
+  policyName: r-drbd-volume-delete
+  validationActions: [Deny]
