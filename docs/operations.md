@@ -45,7 +45,8 @@ A publish to a node listed in `attachmentErrors` fails at once with ResourceExha
 
 Logs:
 
-    kubectl -n r-drbd-system logs deploy/r-drbd-controller -c controller
+    kubectl -n r-drbd-system logs -l app=r-drbd-controller -c controller --prefix
+    kubectl -n r-drbd-system get lease r-drbd-controller -o jsonpath='{.spec.holderIdentity}'
     kubectl -n r-drbd-system logs ds/r-drbd-agent -c agent
 
 Set `RUST_LOG=debug` on a container for more detail.

@@ -4,7 +4,11 @@ metadata:
   name: r-drbd-controller
   namespace: r-drbd-system
 spec:
-  replicas: 1
+  # One leads, one stands by: a dead leader is replaced when its Lease expires,
+  # without waiting for the node to be declared dead and the pod rescheduled.
+  replicas: 2
+  # Two builds never run side by side: the standby serves CSI from its own
+  # build while the leader reconciles with another.
   strategy:
     type: Recreate
   selector:
@@ -17,6 +21,14 @@ spec:
       priorityClassName: system-cluster-critical
       # Preferred, not required: k3s and RKE2 label control-plane nodes "true", managed clusters have none.
       affinity:
+        # Preferred, so single-node installs still schedule both.
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels: {app: r-drbd-controller}
+                topologyKey: kubernetes.io/hostname
         nodeAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             - weight: 100
@@ -59,7 +71,7 @@ spec:
             - --feature-gates=Topology=true
             - --extra-create-metadata
             - --default-fstype=xfs
-            - --leader-election=false
+            - --leader-election=true
             - --timeout=60s
             - --enable-capacity
             # The owner is the Deployment: pod, then ReplicaSet, then Deployment.
@@ -75,17 +87,17 @@ spec:
             - {name: socket-dir, mountPath: /csi}
         - name: csi-attacher
           image: registry.k8s.io/sig-storage/csi-attacher:v4.13.0
-          args: ["--csi-address=/csi/csi.sock", "--leader-election=false", "--timeout=60s", "--v=2"]
+          args: ["--csi-address=/csi/csi.sock", "--leader-election=true", "--timeout=60s", "--v=2"]
           volumeMounts:
             - {name: socket-dir, mountPath: /csi}
         - name: csi-resizer
           image: registry.k8s.io/sig-storage/csi-resizer:v2.2.1
-          args: ["--csi-address=/csi/csi.sock", "--leader-election=false", "--timeout=60s", "--v=2"]
+          args: ["--csi-address=/csi/csi.sock", "--leader-election=true", "--timeout=60s", "--v=2"]
           volumeMounts:
             - {name: socket-dir, mountPath: /csi}
         - name: csi-snapshotter
           image: registry.k8s.io/sig-storage/csi-snapshotter:v8.6.0
-          args: ["--csi-address=/csi/csi.sock", "--leader-election=false", "--timeout=60s", "--v=2"]
+          args: ["--csi-address=/csi/csi.sock", "--leader-election=true", "--timeout=60s", "--v=2"]
           volumeMounts:
             - {name: socket-dir, mountPath: /csi}
       volumes:
