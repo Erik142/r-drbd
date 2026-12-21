@@ -7,10 +7,11 @@ WORKDIR /src
 COPY . .
 # Compiled dependencies survive a source change in the cache mounts; CI
 # carries them from run to run.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked --target x86_64-unknown-linux-musl -p r-drbd \
- && install -D target/x86_64-unknown-linux-musl/release/r-drbd /out/r-drbd
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    target="$(uname -m)-unknown-linux-musl" \
+ && cargo build --release --locked --target "$target" -p r-drbd \
+ && install -D "target/$target/release/r-drbd" /out/r-drbd
 
 FROM docker.io/library/alpine:3.24 AS drbd-utils
 ARG DRBD_UTILS_VERSION=9.35.0
@@ -37,6 +38,19 @@ RUN cd drbd-utils-${DRBD_UTILS_VERSION} \
  && chmod 1777 /out/tmp
 COPY deploy/image/drbd.conf /out/etc/drbd.conf
 
+# For hosts that ship lvm and xfsprogs but not the rest (Talos): build with
+# --target talos. R_DRBD_IMAGE_TOOLS names what runs from the image, so keep
+# it in step with the packages.
+FROM docker.io/library/alpine:3.24 AS talos
+RUN apk add --no-cache blkid wipefs mount umount findmnt util-linux-misc xfsprogs-extra
+COPY --from=drbd-utils /out/ /
+COPY --from=build /out/r-drbd /r-drbd
+ENV PATH=/usr/sbin:/sbin:/usr/bin:/bin \
+    R_DRBD_IMAGE_TOOLS=blkid,wipefs,mount,umount,findmnt,blockdev,xfs_admin,dd,sync,ionice
+USER 0
+ENTRYPOINT ["/r-drbd"]
+
+# The default target: the last stage.
 FROM scratch
 COPY --from=drbd-utils /out/ /
 COPY --from=build /out/r-drbd /r-drbd
