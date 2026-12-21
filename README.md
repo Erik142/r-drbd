@@ -17,7 +17,7 @@ Kubernetes CRDs are the API; one static binary runs as the controller and as a p
 
 ## Requirements
 
-- Kubernetes, OpenShift or MicroShift; the external-snapshotter CRDs and snapshot controller for snapshots.
+- Kubernetes 1.30 or later, or OpenShift or MicroShift 4.17 or later; the external-snapshotter CRDs and snapshot controller for snapshots.
 - On every storage node: the DRBD 9 kernel module, lvm2, xfsprogs, and a thin pool in a VG or blank disks the agent builds one from. drbd-utils comes in the image.
 - TCP ports 11000 to 11999 open between nodes for DRBD.
 - 3 nodes for replicated volumes: DRBD quorum needs a third vote, which can come from a node without storage.

@@ -30,6 +30,7 @@ On every node that stores data, also:
 
 Cluster:
 
+- Kubernetes 1.30 or later (OpenShift or MicroShift 4.17), for ValidatingAdmissionPolicy.
 - TCP ports 11000 to 11999 open between nodes for DRBD.
 - For replicated volumes, 3 nodes: DRBD quorum needs a third vote.
   The third node can be a diskless tiebreaker with no Pool.

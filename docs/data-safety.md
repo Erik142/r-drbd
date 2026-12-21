@@ -15,7 +15,7 @@ These are the guarantees.
 ## Lost data stays visible
 
 - A local volume whose LV disappeared after it was reported is not recreated.
-  Its replica reports `present: false` and a `lastError` until you delete the Volume.
+  Its replica reports `present: false` and a `lastError` until you delete its PVC.
 - A replicated volume rebuilds a lost LV as an empty one with fresh DRBD metadata, then DRBD copies everything from a healthy peer.
   A rebuilt replica never claims to hold data it does not have.
 - A restore whose snapshot LV is missing fails; it never creates an empty volume in its place.

@@ -112,6 +112,9 @@ CSI calls wait for Ready up to 30 s, then return an error; the CSI sidecars retr
 ## Deleting
 
 Deleting the PVC (reclaim policy Delete) deletes the Volume.
+A ValidatingAdmissionPolicy (Kubernetes 1.30 or later) refuses anyone else deleting a Volume, because that destroys the data under a PVC that stays Bound.
+To delete one by hand, for example a leftover with no PV, annotate it `r-drbd.io/allow-delete=true` first.
+Removing the CRD deletes every Volume without asking.
 Each agent takes DRBD down and removes the LV.
 The Volume's finalizer stays until every replica reports it gone.
 

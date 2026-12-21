@@ -118,7 +118,7 @@ It refuses any move while:
 
 A diskful replica is also refused while:
 
-- `status.initializedAt` is not set and the evicted node is the one that makes the first data: a volume never Ready holds nothing, so delete and recreate it.
+- `status.initializedAt` is not set and the evicted node is the one that makes the first data: a volume never Ready holds nothing, so delete its PVC and create it again.
   Any other replica of a volume never Ready moves as usual.
 - No other diskful replica is UpToDate with quorum, or a previous rebuild is still running.
 - The Volume is pinned to that node (`spec.node`, or `spec.pool` on that node).
