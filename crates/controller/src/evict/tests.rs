@@ -92,6 +92,7 @@ struct Case {
     views: Vec<placer::PoolView>,
     ready: Vec<String>,
     used: Used,
+    evicted: BTreeSet<String>,
 }
 
 impl Case {
@@ -113,6 +114,7 @@ impl Case {
                 .map(|s| (*s).to_owned())
                 .collect(),
             used,
+            evicted: BTreeSet::new(),
         }
     }
 
@@ -143,12 +145,13 @@ impl Case {
             entries: &self.entries,
             initialized: self.initialized,
             split_brain: self.split_brain,
-            snapshot_in_progress: self.snapshot,
+            snapshot_in_progress: &|| self.snapshot.map(str::to_owned),
             fresh: &fresh,
             node_exists: &exists,
             views: &views,
             live_nodes: &live,
             used: &self.used,
+            evicted: &self.evicted,
         })
     }
 }
@@ -555,4 +558,99 @@ fn orphans() {
             { "op": "remove", "path": "/status/replicas/1" },
         ])
     );
+}
+
+fn restored(s: Step) -> (Assignment, String) {
+    match s {
+        Step::Restore { next, event } => (next, event),
+        other => panic!("not a restore: {other:?}"),
+    }
+}
+
+/// n1 and n2 diskful, no tiebreaker.
+fn without_tiebreaker() -> Case {
+    let mut c = Case::new(&[]);
+    c.a.replicas.retain(|r| r.role == Role::Diskful);
+    c.entries.retain(|e| e.node != "n3");
+    c.used = Used::from_assignments([&c.a]);
+    c
+}
+
+#[test]
+fn a_settled_volume_without_a_tiebreaker_gets_one() {
+    let c = without_tiebreaker();
+    let (next, event) = restored(c.decide());
+    // n3 and n5 hold no pool of the tier and carry no load: n3 sorts first.
+    assert_eq!(event, "tiebreaker of vol added on n3");
+    let t = next.replicas.last().unwrap();
+    assert_eq!(
+        (t.node.as_str(), t.node_id, t.pool.as_deref(), t.role),
+        ("n3", 2, None, Role::Tiebreaker)
+    );
+    // The DRBD parameters and the data replicas stay.
+    assert_eq!((next.minor, &next.secret), (c.a.minor, &c.a.secret));
+    assert_eq!(next.replicas[..2], c.a.replicas[..]);
+}
+
+#[test]
+fn no_live_node_no_tiebreaker() {
+    // The third node's agent is down, as when the volume was placed.
+    let mut c = without_tiebreaker();
+    c.ready = vec!["n1".into(), "n2".into()];
+    assert_eq!(c.decide(), Step::Idle);
+    c.ready.push("n3".into());
+    c.stale = vec!["n3"];
+    assert_eq!(c.decide(), Step::Idle);
+    c.stale.clear();
+    assert!(matches!(c.decide(), Step::Restore { .. }));
+}
+
+#[test]
+fn a_tiebreaker_waits_for_a_quiet_volume() {
+    let mut c = without_tiebreaker();
+    c.initialized = false;
+    assert_eq!(c.decide(), Step::Idle);
+    c.initialized = true;
+    c.split_brain = true;
+    assert_eq!(c.decide(), Step::Idle);
+    c.split_brain = false;
+    c.snapshot = Some("snap");
+    assert_eq!(c.decide(), Step::Idle);
+    c.snapshot = None;
+    c.spec.resolve = Some(Resolve {
+        survivor: "n1".into(),
+    });
+    assert_eq!(c.decide(), Step::Idle);
+}
+
+#[test]
+fn only_a_two_replica_volume_gets_a_tiebreaker() {
+    let mut c = without_tiebreaker();
+    c.spec.replicas = 3;
+    assert_eq!(c.decide(), Step::Idle);
+    // One data replica left: nothing to break a tie between.
+    let mut c = without_tiebreaker();
+    c.a.replicas.retain(|r| r.node == "n1");
+    assert_eq!(c.decide(), Step::Idle);
+    // A pending eviction acts first, and its own move adds the tiebreaker.
+    let c = {
+        let mut c = without_tiebreaker();
+        c.spec.evict = vec!["n9".into()];
+        c
+    };
+    assert!(matches!(c.decide(), Step::Clear { .. }));
+}
+
+#[test]
+fn an_evicted_node_never_gets_the_tiebreaker() {
+    // n3's tiebreaker was dropped when n3 was evicted and no other node was
+    // live; n3 is off spec.evict now and live again.
+    let mut c = without_tiebreaker();
+    c.ready = vec!["n1".into(), "n2".into(), "n3".into()];
+    c.evicted = ["n3".to_owned()].into();
+    assert_eq!(c.decide(), Step::Idle);
+    c.ready.push("n5".into());
+    let (next, event) = restored(c.decide());
+    assert_eq!(event, "tiebreaker of vol added on n5");
+    assert_eq!(next.replicas.last().unwrap().node, "n5");
 }

@@ -125,6 +125,7 @@ A diskful replica is also refused while:
 - The Volume is pinned to that node (`spec.node`, or `spec.pool` on that node).
 
 A tiebreaker holds no data: it moves to another free node, or is dropped when there is none.
+A volume without one gets one again, with a `TiebreakerAdded` Event, as soon as another node is live; a node that was in `spec.evict` is not taken (the controller remembers that only until it restarts or loses the Lease, so delete the Node object of a node retired for good).
 
 While blocked, it emits an `EvictionBlocked` Event and keeps trying.
 On success, it emits `Evicted`.

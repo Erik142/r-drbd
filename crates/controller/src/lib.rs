@@ -312,6 +312,9 @@ pub(crate) struct Memory {
     /// Per Volume uid: the EvictionBlocked text last sent as an Event, so a
     /// block that lasts emits one Event per reason, not one per pass.
     pub(crate) evict_blocked: HashMap<String, String>,
+    /// Per Volume uid: every node seen in spec.evict. None of them gets a
+    /// restored tiebreaker, as none gets a moved one; lost with the leader.
+    pub(crate) evicted: HashMap<String, BTreeSet<String>>,
     /// Per Volume uid: the kind of the status apply failure last sent as
     /// an Event; cleared once an apply succeeds.
     pub(crate) status_failed: HashMap<String, String>,
@@ -494,6 +497,7 @@ async fn pass(ctx: &Ctx<'_>, memory: &mut Memory) -> Option<Duration> {
     memory.resolving.retain(|uid| seen.contains_key(uid));
     memory.initialized.retain(|uid, _| seen.contains_key(uid));
     memory.evict_blocked.retain(|uid, _| seen.contains_key(uid));
+    memory.evicted.retain(|uid, _| seen.contains_key(uid));
     memory.attach_failed.retain(|uid, _| seen.contains_key(uid));
     memory.status_failed.retain(|uid, _| seen.contains_key(uid));
     memory

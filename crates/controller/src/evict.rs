@@ -1,4 +1,5 @@
-//! spec.evict: re-placing the replica a dead or retired node holds.
+//! spec.evict: re-placing the replica a dead or retired node holds, and the
+//! tiebreaker a settled volume lacks.
 //! The controller never fills the list itself; an operator or a human
 //! does, because only they know a node is fenced. One move per volume and
 //! pass: the first listed node by name that can act.
@@ -20,7 +21,7 @@ pub struct Input<'a> {
     pub split_brain: bool,
     /// A Snapshot of this volume in Suspending or Taking: a node that
     /// joins now would ack Taking with a blank LV.
-    pub snapshot_in_progress: Option<&'a str>,
+    pub snapshot_in_progress: &'a dyn Fn() -> Option<String>,
     /// The node's agent Lease is fresh.
     pub fresh: &'a dyn Fn(&str) -> bool,
     /// The core Node object exists; deleting it is the operator's proof
@@ -31,6 +32,8 @@ pub struct Input<'a> {
     /// Nodes placement may use (Ready, agent fresh), sorted.
     pub live_nodes: &'a [String],
     pub used: &'a Used,
+    /// Nodes once in spec.evict: never a tiebreaker.
+    pub evicted: &'a BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Input<'_> {
@@ -43,7 +46,7 @@ impl std::fmt::Debug for Input<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// spec.evict is empty.
+    /// Nothing to do: spec.evict is empty and the volume has what it needs.
     Idle,
     /// The node holds nothing and is not attached: drop it from spec.evict.
     Clear {
@@ -65,6 +68,13 @@ pub enum Step {
         next: Assignment,
         /// The (node, pool) of a new diskful replica, for the reservation.
         diskful: Option<(String, String)>,
+        event: String,
+    },
+    /// A volume with two data replicas and no tiebreaker (none had a live
+    /// node when it was placed, or its node was dropped): write `next`,
+    /// which adds one.
+    Restore {
+        next: Assignment,
         event: String,
     },
 }
@@ -121,7 +131,7 @@ fn common_precondition(i: &Input<'_>, node: &str) -> Option<String> {
     if i.split_brain {
         return Some("split brain".into());
     }
-    if let Some(snap) = i.snapshot_in_progress {
+    if let Some(snap) = (i.snapshot_in_progress)() {
         return Some(format!("snapshot {snap} in progress"));
     }
     // A stale Lease shows only that the agent is down, not that the node
@@ -203,7 +213,7 @@ fn add_tiebreaker(i: &Input<'_>, next: &mut Assignment) -> Option<String> {
     let live: Vec<String> = i
         .live_nodes
         .iter()
-        .filter(|n| !i.spec.evict.contains(n))
+        .filter(|n| !i.spec.evict.contains(n) && !i.evicted.contains(*n))
         .filter(|n| !departing(i.assignment, i.entries, n))
         .filter(|n| !next.replicas.iter().any(|r| &r.node == *n))
         .cloned()
@@ -352,7 +362,26 @@ pub fn decide(i: &Input<'_>) -> Step {
             }
         }
     }
-    held.unwrap_or(Step::Idle)
+    held.unwrap_or_else(|| restore_tiebreaker(i))
+}
+
+/// Without a tiebreaker, losing either data node suspends IO. Once a live
+/// node exists, a settled volume gets one: not while an eviction, a
+/// resolution or a snapshot changes the assignment, nor with a split brain.
+fn restore_tiebreaker(i: &Input<'_>) -> Step {
+    if i.spec.resolve.is_some() || i.split_brain || !i.initialized {
+        return Step::Idle;
+    }
+    let mut next = i.assignment.clone();
+    match add_tiebreaker(i, &mut next) {
+        // Asked last: it scans every Snapshot, and most passes end above.
+        Some(_) if (i.snapshot_in_progress)().is_some() => Step::Idle,
+        Some(node) => Step::Restore {
+            next,
+            event: format!("tiebreaker of {} added on {node}", i.name),
+        },
+        None => Step::Idle,
+    }
 }
 
 fn decide_node(i: &Input<'_>, node: &String) -> Step {
