@@ -1752,3 +1752,128 @@ async fn snapshot_delete_skips_a_gone_holder() {
     })
     .await;
 }
+
+async fn taints_of(client: &Client, node: &str) -> Vec<String> {
+    Api::<k8s_openapi::api::core::v1::Node>::all(client.clone())
+        .get(node)
+        .await
+        .expect("node")
+        .spec
+        .and_then(|s| s.taints)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.key)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn a_dead_writer_node_is_fenced_once_its_volume_is_safe() {
+    const OUT: &str = "node.kubernetes.io/out-of-service";
+    let assets = require_envtest!();
+    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| {
+        c.lease_stale = SHORT_STALE;
+        c.auto_fence = true;
+        c.fence_grace = Duration::from_secs(2);
+    })
+    .await;
+    cluster(&client).await;
+    // A taint of the operator's own must survive both patches.
+    Api::<k8s_openapi::api::core::v1::Node>::all(client.clone())
+        .patch(
+            "n1",
+            &PatchParams::default(),
+            &Patch::Merge(&json!({ "spec": { "taints": [
+                { "key": "example.com/mine", "effect": "NoSchedule" }
+            ]}})),
+        )
+        .await
+        .expect("taint");
+    let [a1, a2, a3] = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
+    create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
+    let v = volume_where(&client, "rep", |v| v.spec.assignment.is_some()).await;
+    let g = v.metadata.generation;
+    patch_spec(&client, "rep", json!({ "attachments": ["n1"] })).await;
+    let mut writer = healthy("n1", &["n2", "n3"], g);
+    writer.in_use = true;
+    a1.report("rep", writer).await;
+    // n2 still sees n1: the replication path is up, so n1 is not provably out.
+    a2.report("rep", healthy("n2", &["n1", "n3"], g)).await;
+    a3.report("rep", healthy("n3", &["n1", "n2"], g)).await;
+
+    // n1 goes silent.
+    support::agent_lease(&client, "n1", Duration::from_secs(60), true).await;
+    support::set_node_ready(&client, "n1", false).await;
+    let blocked = support::eventually(Duration::from_secs(20), || async {
+        let e = events_of(&client, "n1", "FenceBlocked").await;
+        (!e.is_empty()).then_some(e)
+    })
+    .await;
+    assert!(
+        blocked[0]
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("reports n1 disconnected")),
+        "{blocked:?}"
+    );
+    assert!(!taints_of(&client, "n1").await.contains(&OUT.to_owned()));
+
+    // n2 now has quorum without n1 and sees it gone.
+    let mut seen = healthy("n2", &["n3"], g);
+    seen.peers.insert("n1".into(), "Connecting".into());
+    a2.report("rep", seen).await;
+    let taints = support::eventually(Duration::from_secs(20), || async {
+        let t = taints_of(&client, "n1").await;
+        t.contains(&OUT.to_owned()).then_some(t)
+    })
+    .await;
+    assert!(
+        taints.contains(&"example.com/mine".to_owned()),
+        "{taints:?}"
+    );
+    assert_eq!(events_of(&client, "n1", "NodeFenced").await.len(), 1);
+
+    // The node returns: only our taint goes.
+    support::agent_lease(&client, "n1", Duration::ZERO, false).await;
+    support::set_node_ready(&client, "n1", true).await;
+    let taints = support::eventually(Duration::from_secs(20), || async {
+        let t = taints_of(&client, "n1").await;
+        (!t.contains(&OUT.to_owned())).then_some(t)
+    })
+    .await;
+    assert!(
+        taints.contains(&"example.com/mine".to_owned()),
+        "{taints:?}"
+    );
+    assert_eq!(events_of(&client, "n1", "NodeUnfenced").await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fencing_is_off_unless_asked_for() {
+    let assets = require_envtest!();
+    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| {
+        c.lease_stale = SHORT_STALE;
+        c.fence_grace = Duration::from_secs(1);
+    })
+    .await;
+    cluster(&client).await;
+    let [a1, a2] = ["n1", "n2"].map(|n| FakeAgent::new(&client, n));
+    create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
+    let v = volume_where(&client, "rep", |v| v.spec.assignment.is_some()).await;
+    let g = v.metadata.generation;
+    patch_spec(&client, "rep", json!({ "attachments": ["n1"] })).await;
+    let mut writer = healthy("n1", &["n2"], g);
+    writer.in_use = true;
+    a1.report("rep", writer).await;
+    let mut seen = healthy("n2", &[], g);
+    seen.peers.insert("n1".into(), "Connecting".into());
+    a2.report("rep", seen).await;
+    support::agent_lease(&client, "n1", Duration::from_secs(60), true).await;
+    support::set_node_ready(&client, "n1", false).await;
+    tokio::time::sleep(SHORT_STALE + Duration::from_secs(5)).await;
+    let taints = taints_of(&client, "n1").await;
+    assert!(
+        !taints.contains(&"node.kubernetes.io/out-of-service".to_owned()),
+        "{taints:?}"
+    );
+}

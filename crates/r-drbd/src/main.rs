@@ -22,6 +22,14 @@ enum Role {
         /// Lease holder identity; defaults to the hostname (the pod name).
         #[arg(long, env = "POD_NAME")]
         identity: Option<String>,
+        /// Taint a dead node out-of-service once its volumes are provably
+        /// safe, so pods restart elsewhere. Needs `patch` on nodes.
+        #[arg(long, env = "R_DRBD_AUTO_FENCE")]
+        auto_fence: bool,
+        /// Seconds a node must be NotReady with a stale agent before it is
+        /// fenced.
+        #[arg(long, env = "R_DRBD_FENCE_GRACE_SECS", default_value_t = 20)]
+        fence_grace_secs: u64,
     },
     /// Reconcile LVM and DRBD on this node; serve the CSI node plugin.
     Agent {
@@ -122,6 +130,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 csi_endpoint,
                 namespace,
                 identity,
+                auto_fence,
+                fence_grace_secs,
             } => {
                 let identity = match identity {
                     Some(id) => id,
@@ -130,9 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .to_string_lossy()
                         .into_owned(),
                 };
-                controller::run(controller::Config::new(namespace, csi_endpoint, identity))
-                    .await
-                    .map_err(Into::into)
+                let mut cfg = controller::Config::new(namespace, csi_endpoint, identity);
+                cfg.auto_fence = auto_fence;
+                cfg.fence_grace = std::time::Duration::from_secs(fence_grace_secs);
+                controller::run(cfg).await.map_err(Into::into)
             }
             Role::Agent {
                 node,
