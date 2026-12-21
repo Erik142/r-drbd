@@ -199,6 +199,22 @@ enum Resize {
     Waiting,
 }
 
+/// Why the backing disk must not be attached. DRBD detaches on a write
+/// error from a full or failed thin pool; attaching again resyncs into that
+/// pool, which fails at once and has locked a node up (DRBD 9.3).
+fn pool_fault(reads: &Reads, place: &Place) -> Option<String> {
+    let health = reads.thin_health(place)?;
+    Some(format!("thin pool {} health: {health}", place.thin))
+}
+
+/// The local backing disk is attached.
+fn attached(r: &Resource) -> bool {
+    r.devices
+        .get(&VOLUME)
+        .and_then(|d| d.disk.as_deref())
+        .is_some_and(|d| d != "Diskless")
+}
+
 /// Why the initial node must not start without its missing peers, if
 /// anything.
 fn timeout_blocker(s: &Step<'_>, r: &Resource, lost: bool) -> Option<&'static str> {
@@ -867,16 +883,25 @@ impl Reconciler {
             }
         }
 
+        let sick = backing.as_ref().and_then(|b| pool_fault(reads, &b.2));
+
         match adjust_blocker(s, snapshots, resolved) {
             Some(why) => tracing::debug!(volume = name, why, "adjust held"),
             None => {
-                if let Some(held) = self.adjust_if_needed(s, &name).await? {
+                if let Some(held) = self.adjust_if_needed(s, &name, sick.is_some()).await? {
                     // Only the adjust waits; the rest of the pass runs.
                     tracing::warn!(volume = name, held, "adjust backed off");
                     facts.last_error = Some(held);
                     complete = false;
                 }
             }
+        }
+
+        if let Some(why) = sick
+            && !self.tracked(&name).is_some_and(|r| attached(&r))
+        {
+            facts.last_error = Some(format!("disk left detached: {why}"));
+            complete = false;
         }
 
         if diskful {
@@ -1709,9 +1734,18 @@ impl Reconciler {
         &mut self,
         s: &Step<'_>,
         name: &str,
+        skip_disk: bool,
     ) -> Result<Option<String>, String> {
+        let (dry_run, argv) = if skip_disk {
+            (
+                argv::adjust_skip_disk_dry_run(name),
+                argv::adjust_skip_disk(name),
+            )
+        } else {
+            (argv::adjust_dry_run(name), argv::adjust(name))
+        };
         let planned = self
-            .drbd_cmd(&argv::adjust_dry_run(name), DRBD_TIMEOUT)
+            .drbd_cmd(&dry_run, DRBD_TIMEOUT)
             .await
             .map_err(|e| format!("adjust {name} (dry run): {e}"))?;
         let planned = planned.trim().to_owned();
@@ -1739,7 +1773,6 @@ impl Reconciler {
         if s.res.is_none() {
             self.probe_port(s.mine).await?;
         }
-        let argv = argv::adjust(name);
         let mut retries = self.drbd.adjust_retry.iter();
         loop {
             match run_any(self.lvm.exec(), &argv, DRBD_TIMEOUT).await {

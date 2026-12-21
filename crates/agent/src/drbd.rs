@@ -155,6 +155,16 @@ pub mod argv {
         a(&["drbdadm", "--dry-run", "adjust", res])
     }
 
+    /// [`adjust`] that leaves the backing disk as it is: no attach and no
+    /// metadata commands.
+    pub fn adjust_skip_disk(res: &str) -> Vec<String> {
+        a(&["drbdadm", "adjust", "--skip-disk", res])
+    }
+
+    pub fn adjust_skip_disk_dry_run(res: &str) -> Vec<String> {
+        a(&["drbdadm", "--dry-run", "adjust", "--skip-disk", res])
+    }
+
     /// Parses `candidate` in place of `installed` together with the rest of
     /// the host's DRBD configuration, so a clash with another resource's
     /// minor fails here too.
