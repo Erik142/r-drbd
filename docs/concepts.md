@@ -2,7 +2,8 @@
 
 ## One binary, two roles
 
-- `r-drbd controller`: a Deployment with one replica.
+- `r-drbd controller`: a Deployment with two replicas, one active and one standby.
+  Only the Lease holder reconciles and writes status; both serve CSI, and the sidecars' own election picks which one is called.
   It places volumes, allocates DRBD parameters, drives snapshots and serves the CSI controller plugin.
 - `r-drbd agent`: a DaemonSet on every node.
   It creates thin LVs and DRBD resources on its node, reports their state and serves the CSI node plugin.

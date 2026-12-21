@@ -59,13 +59,12 @@ async fn waits_for_an_expired_lease() {
     let _b = support::spawn(env.clients().await, cfg);
     tokio::time::sleep(Duration::from_secs(15)).await;
     assert_eq!(holder(&client).await.as_deref(), Some("ghost"));
-    assert!(!sock.exists(), "CSI started before leadership");
+    assert!(
+        sock.exists(),
+        "the sidecars of a standby need its CSI socket"
+    );
     support::eventually(Duration::from_secs(45), || async {
         (holder(&client).await.as_deref() == Some("second")).then_some(())
-    })
-    .await;
-    support::eventually(Duration::from_secs(10), || async {
-        sock.exists().then_some(())
     })
     .await;
 }
@@ -87,15 +86,14 @@ async fn second_controller_stays_standby() {
     // Longer than a renew period: the first keeps the lease.
     tokio::time::sleep(Duration::from_secs(15)).await;
     assert_eq!(holder(&client).await.as_deref(), Some("first"));
-    assert!(!sock.exists(), "standby started its CSI endpoint");
+    assert!(
+        sock.exists(),
+        "the sidecars of a standby need its CSI socket"
+    );
     // The first dies without releasing; the second takes over once it expires.
     drop(a);
     support::eventually(Duration::from_secs(60), || async {
         (holder(&client).await.as_deref() == Some("second")).then_some(())
-    })
-    .await;
-    support::eventually(Duration::from_secs(10), || async {
-        sock.exists().then_some(())
     })
     .await;
 }

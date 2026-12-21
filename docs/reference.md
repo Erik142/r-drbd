@@ -236,7 +236,8 @@ Other environment:
 
 | Object | Purpose |
 |---|---|
-| Lease `r-drbd-controller` | Controller leader election |
+| Lease `r-drbd-controller` | Controller leader election; the holder is the active one of the two replicas |
+| Leases `r-drbd-io`, `external-attacher-leader-r-drbd-io`, `external-resizer-r-drbd-io`, `external-snapshotter-leader-r-drbd-io` | The CSI sidecars' own elections: which replica's sidecars act |
 | Lease `r-drbd-agent-<node>` | Agent heartbeat, renewed every 10 s, stale after 40 s |
 | CSIStorageCapacity, in the controller's namespace | Capacity per node and StorageClass for the scheduler; owned by the controller Deployment |
 | Node annotations `r-drbd.io/drbd-kernel`, `r-drbd.io/drbd-utils`, `r-drbd.io/lvm` | Tool versions seen by the agent |

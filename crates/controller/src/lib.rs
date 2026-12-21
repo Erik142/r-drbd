@@ -224,8 +224,8 @@ fn request_config(mut config: kube::Config) -> kube::Config {
 }
 
 /// Connects with the in-cluster or kubeconfig credentials and runs until
-/// SIGTERM (Ok, Lease released) or until leadership is lost or a component
-/// fails (Err); the caller exits the process.
+/// SIGTERM (Ok, Lease released) or until leadership is lost (Err, Lease left
+/// to expire) or a component fails (Err); the caller exits the process.
 pub async fn run(mut cfg: Config) -> Result<(), Error> {
     cfg.identity = leader::per_process(&cfg.identity);
     let config = kube::Config::infer().await.map_err(Error::KubeConfig)?;
@@ -253,31 +253,37 @@ pub async fn run_until(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
     let Clients { watch, request } = clients;
-    let mut shutdown = std::pin::pin!(shutdown);
-    tokio::select! {
-        r = leader::acquire(&request, &cfg.namespace, &cfg.identity) => r?,
-        () = &mut shutdown => return Ok(()),
-    }
-    info!(
-        identity = cfg.identity,
-        "leader; starting reconcilers and CSI"
-    );
     let (stores, watchers) = store::start(watch, &cfg.namespace, cfg.lease_stale);
     let (namespace, identity) = (cfg.namespace.clone(), cfg.identity.clone());
-    let hold = leader::hold(request.clone(), &namespace, &identity);
-    let reconcile = reconcile_loop(request.clone(), stores.clone(), cfg.clone());
-    let csi = csi::serve(request.clone(), stores, cfg);
+    // CSI serves before the Lease: the sidecars of a standby exit without
+    // their socket, and their own election picks which pod is called.
+    let csi = csi::serve(request.clone(), stores.clone(), cfg.clone());
+    // A holder that lost the Lease leaves it for contenders to wait out: its
+    // last writes may still be in flight.
+    let lost = std::sync::atomic::AtomicBool::new(false);
+    let lead = async {
+        leader::acquire(&request, &cfg.namespace, &cfg.identity).await?;
+        info!(identity = cfg.identity, "leader; starting reconcilers");
+        tokio::select! {
+            e = leader::hold(request.clone(), &namespace, &identity) => {
+                lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(e)
+            }
+            r = reconcile_loop(request.clone(), stores.clone(), cfg.clone()) => r,
+        }
+    };
     let result = tokio::select! {
-        e = hold => return Err(e),
+        r = lead => r,
         e = watchers => Err(e),
-        r = reconcile => r,
         r = csi => r,
-        () = &mut shutdown => {
+        () = shutdown => {
             info!("shutting down");
             Ok(())
         }
     };
-    leader::release(request, &namespace, &identity).await;
+    if !lost.load(std::sync::atomic::Ordering::Relaxed) {
+        leader::release(request, &namespace, &identity).await;
+    }
     result
 }
 

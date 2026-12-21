@@ -84,7 +84,7 @@ Peak over the 9 samples of the burst (each column its own maximum):
 
 - Even the whole agent container stays under 30 MiB at its peak (23.0 MiB).
 - The agent pod with its registrar reached 30.9 MiB on node A with 20 Volumes; the target is on the process, which stays met.
-- The controller pod with its four CSI sidecars: 121.5 MiB idle, 162.2 MiB with 20 Volumes.
+- The controller pod with its four CSI sidecars: 121.5 MiB idle, 162.2 MiB with 20 Volumes, measured with one replica; a standby costs about the same again.
 - `memory.current` can be below VmRSS: file pages of the binary first read by another cgroup count in RSS but are not charged to the container.
 
 CPU time of each container over its first 10 min, idle:
