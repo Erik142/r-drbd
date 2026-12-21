@@ -335,6 +335,16 @@ impl Reads {
             .filter(|&c| c > 0)
     }
 
+    /// LVM's word for what is wrong with the thin pool, from the rows this
+    /// pass read; `None` when healthy or not read.
+    fn thin_health(&self, place: &Place) -> Option<&str> {
+        let rows = self.lvs.get(&place.vg)?.as_ref().ok()?;
+        rows.iter()
+            .find(|r| r.name == place.thin && r.thin_pool)
+            .map(|r| r.health.as_str())
+            .filter(|h| !h.is_empty())
+    }
+
     fn invalidate(&mut self, vg: &str) {
         self.lvs.remove(vg);
         self.vgs.remove(vg);

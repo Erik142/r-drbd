@@ -1836,6 +1836,40 @@ async fn adjust_runs_only_when_the_dry_run_plans_something() {
     );
 }
 
+/// A disk DRBD detached from a full pool stays detached: the network side
+/// is adjusted, nothing is attached until the pool is healthy.
+#[tokio::test]
+async fn an_unhealthy_pool_keeps_the_disk_detached() {
+    let mut r = Rig::new(&up("Diskless", "UpToDate"), up_host());
+    let x = r.x.clone();
+    let sick = pool_row().replace(
+        r#""chunk_size":"65536""#,
+        r#""chunk_size":"65536", "lv_health_status":"out_of_data""#,
+    );
+    x.expect(lvm::cmd::lvs(VG), ok(&json("lv", &[sick, lv(LV_KIB)])));
+    expect_vgs(&x);
+    r.expect_check();
+    expect_lv_tags(&x, &[("pvc-1", &[OWN])]);
+    x.expect(
+        argv::adjust_skip_disk_dry_run("pvc-1"),
+        ok("drbdsetup connect pvc-1 1\n"),
+    )
+    .expect(argv::adjust_skip_disk("pvc-1"), ok(""));
+    let w = r.pass(&[volume(GIB)], &[]).await;
+    assert_eq!(
+        entry_of(&w).last_error.as_deref(),
+        Some("disk left detached: thin pool thin health: out_of_data")
+    );
+
+    // The pool recovered: a plain adjust attaches again.
+    reads_again(&x, &[lv(LV_KIB)]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN])]);
+    dry(&x, "drbdsetup attach 50000\n");
+    x.expect(argv::adjust("pvc-1"), ok(""));
+    let w = r.pass(&[volume(GIB)], &[]).await;
+    assert_eq!(entry_of(&w).last_error, None);
+}
+
 #[tokio::test]
 async fn a_plan_that_keeps_coming_back_backs_off() {
     let mut lines = healthy();
