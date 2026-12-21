@@ -52,6 +52,8 @@ pub mod reason {
     pub const RESOLVE_WITHOUT_SPLIT_BRAIN: &str = "ResolveWithoutSplitBrain";
     /// Event reason once spec.resolve is cleared.
     pub const SPLIT_BRAIN_RESOLVED: &str = "SplitBrainResolved";
+    /// Event reason once a settled volume that lacks one gets a tiebreaker.
+    pub const TIEBREAKER_ADDED: &str = "TiebreakerAdded";
     /// Event reasons of spec.evict.
     pub const EVICTED: &str = "Evicted";
     pub const EVICTION_BLOCKED: &str = "EvictionBlocked";
@@ -1466,9 +1468,14 @@ async fn evict_step(
         .is_some_and(|s| s.initialized_at.is_some())
         || memory.initialized.contains_key(&uid);
     let fresh = |n: &str| ctx.stores.agent_fresh(n);
-    let snapshot = (!v.spec.evict.is_empty())
-        .then(|| snapshot_in_progress(ctx.stores, &name))
-        .flatten();
+    if !v.spec.evict.is_empty() {
+        memory
+            .evicted
+            .entry(uid.clone())
+            .or_default()
+            .extend(v.spec.evict.iter().cloned());
+    }
+    let evicted = memory.evicted.get(&uid).cloned().unwrap_or_default();
     let step = crate::evict::decide(&crate::evict::Input {
         name: &name,
         spec: &v.spec,
@@ -1476,12 +1483,13 @@ async fn evict_step(
         entries,
         initialized,
         split_brain: summary.split_brain.status == TRUE,
-        snapshot_in_progress: snapshot.as_deref(),
+        snapshot_in_progress: &|| snapshot_in_progress(ctx.stores, &name),
         fresh: &fresh,
         node_exists: &|n| ctx.stores.node(n).is_some(),
         views: &placing.views,
         live_nodes: &placing.live_nodes,
         used: &placing.used,
+        evicted: &evicted,
     });
     if !matches!(step, crate::evict::Step::Blocked { .. }) {
         memory.evict_blocked.remove(&uid);
@@ -1516,6 +1524,12 @@ async fn evict_step(
                 Err(e) => warn!(volume = name, error = %e, "clearing spec.evict failed"),
             }
         }
+        crate::evict::Step::Restore { next, event } => {
+            if write_step(memory, placing, api, v, next, None).await {
+                info!(volume = name, event, "tiebreaker restored");
+                crate::event(ctx.client, v, reason::TIEBREAKER_ADDED, &event).await;
+            }
+        }
         crate::evict::Step::Blocked { node, message } => {
             if summary.degraded.status == TRUE {
                 summary.degraded.message = if summary.degraded.message.is_empty() {
@@ -1535,19 +1549,39 @@ async fn evict_step(
             next,
             diskful,
             event,
-        } => match write_assignment(api, v, &next).await {
-            Outcome::Applied => {
-                placing.used.add(&next);
-                if let Some((n, p)) = &diskful {
-                    placing.reserve(n, p, v.spec.size_bytes);
-                }
-                memory.remember(v, next);
+        } => {
+            if write_step(memory, placing, api, v, next, diskful.as_ref()).await {
                 info!(volume = name, node, event, "evicted");
                 crate::event(ctx.client, v, reason::EVICTED, &event).await;
             }
-            Outcome::Unknown => reserve_unknown(memory, placing, v, next),
-            Outcome::Rejected => {}
-        },
+        }
+    }
+}
+
+/// Writes the assignment of an eviction or restore step, reserving what it
+/// takes; true when it applied.
+async fn write_step(
+    memory: &mut Memory,
+    placing: &mut Placing,
+    api: &Api<Volume>,
+    v: &Volume,
+    next: Assignment,
+    diskful: Option<&(String, String)>,
+) -> bool {
+    match write_assignment(api, v, &next).await {
+        Outcome::Applied => {
+            placing.used.add(&next);
+            if let Some((n, p)) = diskful {
+                placing.reserve(n, p, v.spec.size_bytes);
+            }
+            memory.remember(v, next);
+            true
+        }
+        Outcome::Unknown => {
+            reserve_unknown(memory, placing, v, next);
+            false
+        }
+        Outcome::Rejected => false,
     }
 }
 

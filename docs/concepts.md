@@ -35,6 +35,7 @@ A node's DRBD address is its InternalIP.
 Replicated volumes use DRBD quorum.
 With 2 replicas, a third node holds a diskless tiebreaker so a single failure keeps quorum.
 That third node needs DRBD but no Pool.
+A volume placed while no third node is live starts without one; the controller adds it, with a `TiebreakerAdded` Event, once a node is live and the volume is initialized and settled (no eviction, resolution, snapshot or split brain).
 
 ## Tiers
 
