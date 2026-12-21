@@ -11,6 +11,7 @@ pub mod alloc;
 pub mod capacity;
 pub mod csi;
 pub mod evict;
+pub mod fence;
 pub mod leader;
 pub mod pool;
 pub mod snapshot;
@@ -61,6 +62,11 @@ pub struct Config {
     /// The wait before a volume's next snapshot round after a failed one;
     /// it doubles per failure in a row.
     pub round_backoff: Duration,
+    /// Set the out-of-service taint on a dead node (see fence.rs).
+    pub auto_fence: bool,
+    /// How long a node must be NotReady with a stale agent before it is
+    /// fenced.
+    pub fence_grace: Duration,
 }
 
 impl Config {
@@ -79,6 +85,8 @@ impl Config {
             lease_stale: store::LEASE_STALE,
             peer_clear_grace: volume::PEER_CLEAR_GRACE,
             round_backoff: snapshot::BACKOFF_FIRST,
+            auto_fence: false,
+            fence_grace: fence::GRACE,
         }
     }
 }
@@ -330,6 +338,10 @@ pub(crate) struct Memory {
     /// Memory outlives the CSI replace of a Failed Snapshot, which deletes
     /// it; a restart allows one early round.
     pub(crate) round_failures: HashMap<String, snapshot::Failures>,
+    /// Per node: since when it is NotReady with a stale agent.
+    pub(crate) down_since: HashMap<String, std::time::Instant>,
+    /// Per node: the FenceBlocked reason last sent as an Event.
+    pub(crate) fence_blocked: HashMap<String, String>,
 }
 
 impl Memory {
@@ -506,8 +518,13 @@ async fn pass(ctx: &Ctx<'_>, memory: &mut Memory) -> Option<Duration> {
     volume::reconcile_all(ctx, memory).await;
     pool::reconcile_all(ctx, memory).await;
     let snapshots = snapshot::reconcile_all(ctx, memory).await;
+    let fence = if ctx.cfg.auto_fence {
+        fence::reconcile_all(ctx, memory).await
+    } else {
+        None
+    };
     let peers = memory.peer_timer();
-    [snapshots, ctx.stores.next_lease_expiry(), peers]
+    [snapshots, ctx.stores.next_lease_expiry(), peers, fence]
         .into_iter()
         .flatten()
         .min()

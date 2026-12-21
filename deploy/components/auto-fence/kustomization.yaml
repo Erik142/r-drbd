@@ -1,0 +1,22 @@
+# Opt in: the controller taints a dead node node.kubernetes.io/out-of-service
+# so pods with volumes there restart elsewhere on their own. It gets `patch`
+# on nodes and R_DRBD_AUTO_FENCE; see docs/operations.md "Automatic fencing".
+#
+#   components:
+#     - ../components/auto-fence   (path relative to your kustomization)
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target: {kind: ClusterRole, name: r-drbd-controller}
+    patch: |-
+      - op: add
+        path: /rules/-
+        value:
+          apiGroups: [""]
+          resources: ["nodes"]
+          verbs: ["patch"]
+  - target: {kind: Deployment, name: r-drbd-controller}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: R_DRBD_AUTO_FENCE, value: "true"}

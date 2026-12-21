@@ -191,6 +191,7 @@ Pool `Released`: `Removed` (True: thin pool, VG and PV labels removed), `RemoveB
 Pool Events: `DeviceNotUsable` (Warning: an appended path is not blank and stays out of the pool), `PoolNotGrown` (Warning: a growth step failed, or the metadata maximum leaves VG space out of the pool), `ImageOrphanLv` (Warning, once per LV: a snapshot LV whose tag names a uid no Snapshot has or does not parse, or with no tag and named by no ack; left alone), `DeletionWaitsForDiscovery` (Warning, once per change: a deleting Pool waits for its node's answer to the discovery of the Snapshots named).
 
 Volume Events: `Evicted`, `EvictionBlocked`, `TiebreakerAdded`, `SplitBrainResolved`, `PeerUnreachable` (Warning), `PeersReachable`, `AttachmentFailed` (Warning, once per distinct message), `StatusApplyFailed` (Warning, once per error kind until an apply succeeds), `DuplicateAssignment` (Warning on each holder of a minor or port held twice; never rewritten).
+Node Events, with auto-fence: `NodeFenced`, `NodeUnfenced`, `FenceBlocked` (Warning, once per reason).
 
 Snapshot Events: `ImageCopiesDiffer` (Warning, once when `copiesIdentical` is written false; names each holder's digest), `SnapshotLvConflict` (Warning, from a node's agent: an LV of the snapshot LV's name without this Snapshot's uid tag; the round fails and the LV stays), `ImageDiscoveryIncomplete` (Warning, once when a discovery has waited 10 minutes; names the silent nodes), `ImageLost` (Warning, once when a discovery ends Lost).
 
@@ -211,7 +212,7 @@ Topology key: `r-drbd.io/node`, on local volumes only.
 
 ## Command line
 
-    r-drbd controller [--csi-endpoint URL] [--namespace NS] [--identity ID]
+    r-drbd controller [--csi-endpoint URL] [--namespace NS] [--identity ID] [--auto-fence] [--fence-grace-secs N]
     r-drbd agent --node NAME [--csi-endpoint URL] [--namespace NS] [--res-dir DIR]
     r-drbd crds
 
@@ -220,6 +221,8 @@ Topology key: `r-drbd.io/node`, on local volumes only.
 | `--csi-endpoint` | `CSI_ENDPOINT` | `unix:///csi/csi.sock` |
 | `--namespace` | `POD_NAMESPACE` | `r-drbd-system` |
 | `--identity` (controller) | `POD_NAME` | hostname; a random suffix is added per process |
+| `--auto-fence` (controller) | `R_DRBD_AUTO_FENCE` | off; taints a dead node out-of-service, see operations |
+| `--fence-grace-secs` (controller) | `R_DRBD_FENCE_GRACE_SECS` | `20` |
 | `--node` (agent) | `NODE_NAME` | required |
 | `--res-dir` (agent) | `R_DRBD_RES_DIR` | `/var/lib/r-drbd` |
 

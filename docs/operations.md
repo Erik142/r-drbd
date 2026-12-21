@@ -66,6 +66,31 @@ Use the standard non-graceful shutdown: once the node is really off, taint it
 
 and remove the taint when it is back.
 
+### Automatic fencing (opt in)
+
+With the `deploy/components/auto-fence` component, the controller sets that taint itself:
+
+    components:
+      - ../../deploy/components/auto-fence
+
+(or `R_DRBD_AUTO_FENCE=true` plus `patch` on `nodes` for the controller's ClusterRole; `R_DRBD_FENCE_GRACE_SECS`, default 20, sets the grace below).
+
+It fences a node only when all of these hold:
+
+- The node is NotReady and its agent Lease stale, both for the whole grace period.
+- For every Volume attached to the node or in use there, a diskful replica on another node with a fresh agent is UpToDate, has quorum, and reports the node as not Connected.
+- Each such Volume has two diskful replicas.
+
+The third point is what makes it safe: that survivor holds the quorum, so DRBD (`on-no-quorum suspend-io`) cannot let the node ack a write, whether it is dead or only cut off.
+If the check fails, the controller sets nothing and emits a `FenceBlocked` Warning on the Node, once per reason; a node that holds no attached volume is never fenced.
+On success it adds the taint and the annotation `r-drbd.io/fenced-by`, and emits `NodeFenced`.
+When the node is Ready again with a fresh agent, it removes its own taint and the annotation, with `NodeUnfenced`.
+A taint it did not set is never touched, and an existing one is not replaced.
+
+The taint evicts every pod on the node, not only those with r-drbd volumes, and Kubernetes force-detaches their volumes, whatever driver they use.
+Enable it only if that is what you want for a node that stays NotReady beyond the grace.
+It does not help a volume without a second copy, or one whose surviving replicas lack quorum: those wait for the node, as before.
+
 ## Node shutdown
 
 With graceful node shutdown on (see install), a reboot or power-off releases every volume first:
