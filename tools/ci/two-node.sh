@@ -292,6 +292,25 @@ stop_writer
 gone pod rep-io
 verify_on node2
 
+# A dead leader's Lease takes about a minute to pass on, longer than node2
+# takes to reboot: nothing would report it Degraded.
+leader_node() {
+    local holder
+    holder=$(k -n "$SYS" get lease r-drbd-controller -o jsonpath='{.spec.holderIdentity}')
+    # The identity is the pod name and a random suffix.
+    k -n "$SYS" get pod "${holder%-*}" -o jsonpath='{.spec.nodeName}'
+}
+leader_off_node2() {
+    local node holder
+    node=$(leader_node) || return 1
+    [ "$node" != node2 ] && return 0
+    holder=$(k -n "$SYS" get lease r-drbd-controller -o jsonpath='{.spec.holderIdentity}')
+    k -n "$SYS" delete pod "${holder%-*}" --wait=false
+    return 1
+}
+log "leader off node2"
+retry 300 "a leader that survives the reset" leader_off_node2
+
 log "hard reset of node2"
 pod rep-io node1 rep "$WRITER"
 sleep 5
