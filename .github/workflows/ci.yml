@@ -18,7 +18,7 @@ on:
       lane:
         description: Lanes to run
         type: choice
-        options: [all, checks, host-suite, two-node]
+        options: [all, checks, host-suite, two-node, chaos]
         default: all
 permissions:
   contents: read
@@ -37,6 +37,7 @@ jobs:
       checks: ${{ steps.diff.outputs.checks }}
       host-suite: ${{ steps.diff.outputs.host-suite }}
       two-node: ${{ steps.diff.outputs.two-node }}
+      chaos: ${{ steps.diff.outputs.chaos }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -63,12 +64,16 @@ jobs:
           checks=$code
           host=$vm
           two=$vm
+          # Chaos takes long: nightly and manual runs only.
+          chaos=false
+          case $GITHUB_EVENT_NAME in schedule | workflow_dispatch) chaos=$vm ;; esac
           case $LANE in
-            checks) host=false two=false ;;
-            host-suite) checks=false two=false ;;
-            two-node) checks=false host=false ;;
+            checks) host=false two=false chaos=false ;;
+            host-suite) checks=false two=false chaos=false ;;
+            two-node) checks=false host=false chaos=false ;;
+            chaos) checks=false host=false two=false ;;
           esac
-          printf 'checks=%s\nhost-suite=%s\ntwo-node=%s\n' "$checks" "$host" "$two" | tee -a "$GITHUB_OUTPUT"
+          printf 'checks=%s\nhost-suite=%s\ntwo-node=%s\nchaos=%s\n' "$checks" "$host" "$two" "$chaos" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     needs: changes
@@ -177,7 +182,7 @@ jobs:
     needs: changes
     if: >-
       needs.changes.outputs.checks == 'true' || needs.changes.outputs.host-suite == 'true'
-      || needs.changes.outputs.two-node == 'true'
+      || needs.changes.outputs.two-node == 'true' || needs.changes.outputs.chaos == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -241,7 +246,9 @@ jobs:
   # that needs a new disk hands its own to the lanes as a run artifact.
   vm-disk:
     needs: changes
-    if: needs.changes.outputs.host-suite == 'true' || needs.changes.outputs.two-node == 'true'
+    if: >-
+      needs.changes.outputs.host-suite == 'true' || needs.changes.outputs.two-node == 'true'
+      || needs.changes.outputs.chaos == 'true'
     # bootc-image-builder fails its mounts on ubuntu-26.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -368,9 +375,48 @@ jobs:
           path: ${{ runner.temp }}/two-node/logs
           if-no-files-found: ignore
 
+  chaos:
+    needs: [changes, image, vm-disk]
+    if: needs.changes.outputs.chaos == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      NODES: "3"
+      WORKER_MEM: "3584"
+      CHAOS: "1"
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - if: needs.vm-disk.outputs.source == 'ghcr'
+        env:
+          TAG: ${{ needs.vm-disk.outputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: tools/ci/disk-oci.sh pull "$TAG" "$RUNNER_TEMP/vm-disk"
+      - if: needs.vm-disk.outputs.source == 'artifact'
+        uses: actions/download-artifact@v8
+        with:
+          name: vm-disk
+          path: ${{ runner.temp }}/vm-disk
+      - uses: actions/download-artifact@v8
+        with:
+          name: r-drbd-image
+          path: ${{ runner.temp }}/in
+      - env:
+          WORKDIR: ${{ runner.temp }}/chaos
+        run: tools/ci/two-node.sh "$RUNNER_TEMP/vm-disk" "$RUNNER_TEMP/in/r-drbd.tar"
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chaos-logs
+          path: ${{ runner.temp }}/chaos/logs
+          if-no-files-found: ignore
+
   ci-ok:
     if: always()
-    needs: [changes, lint, advisories, build, envtest, image, vm-disk, host-suite, two-node]
+    needs: [changes, lint, advisories, build, envtest, image, vm-disk, host-suite, two-node, chaos]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
