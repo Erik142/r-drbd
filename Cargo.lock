@@ -1733,6 +1733,8 @@ dependencies = [
  "agent",
  "clap",
  "controller",
+ "k8s-openapi",
+ "kube",
  "model",
  "rustix",
  "serde_json",

@@ -125,6 +125,19 @@ k label --overwrite namespace "$NS" pod-security.kubernetes.io/enforce=privilege
 # Already on every node: the checks pull nothing.
 UTIL=$(k -n openshift-ovn-kubernetes get ds ovnkube-node -o jsonpath='{.spec.template.spec.containers[0].image}')
 
+# --- Chaos -------------------------------------------------------------------
+# CHAOS=1 runs the fault tests on this cluster in place of the smoke checks.
+if [ -n "${CHAOS:-}" ]; then
+    log "chaos tests"
+    (cd "$here/../.." && WORKDIR="$WORKDIR" KUBECONFIG="$WORKDIR/kubeconfig" \
+        R_DRBD_CHAOS_VM="$here/vm-exec.sh" R_DRBD_CHAOS_NS="$NS" R_DRBD_CHAOS_IMAGE="$UTIL" \
+        cargo test --locked -p r-drbd --test chaos -- --ignored --test-threads=1 --nocapture)
+    vm_same_boot 1
+    vm_same_boot 2
+    log "chaos lane passed"
+    exit 0
+fi
+
 # --- Helpers -----------------------------------------------------------------
 pvc() { # pvc NAME CLASS SIZE [SNAPSHOT]
     local src=""
