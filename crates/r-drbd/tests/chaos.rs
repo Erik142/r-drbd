@@ -85,12 +85,12 @@ async fn marker(node: &str, vg: &str, volume: &str) -> String {
 }
 
 /// A replicated volume with its first data on node1 and no pod using it.
-async fn provision(client: &Client, namespace: &str) -> Volume {
+async fn provision(client: &Client, namespace: &str, claim_name: &str) -> Volume {
     let claims: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
     let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let claim = serde_json::from_value(json!({
         "apiVersion": "v1", "kind": "PersistentVolumeClaim",
-        "metadata": {"name": "chaos"},
+        "metadata": {"name": claim_name},
         "spec": {"storageClassName": "r-drbd-replicated", "accessModes": ["ReadWriteOnce"],
                  "resources": {"requests": {"storage": "1Gi"}}},
     }))
@@ -101,14 +101,14 @@ async fn provision(client: &Client, namespace: &str) -> Volume {
         .expect("create the claim");
     let pod = serde_json::from_value(json!({
         "apiVersion": "v1", "kind": "Pod",
-        "metadata": {"name": "chaos"},
+        "metadata": {"name": claim_name},
         "spec": {
             "nodeSelector": {"kubernetes.io/hostname": "node1"},
             "terminationGracePeriodSeconds": 1,
             "containers": [{"name": "c", "image": env("R_DRBD_CHAOS_IMAGE"),
                 "command": ["sleep", "infinity"],
                 "volumeMounts": [{"name": "d", "mountPath": "/data"}]}],
-            "volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": "chaos"}}],
+            "volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": claim_name}}],
         },
     }))
     .expect("a pod");
@@ -122,7 +122,7 @@ async fn provision(client: &Client, namespace: &str) -> Volume {
         "the volume is Ready",
         Duration::from_secs(300),
         async || {
-            let Ok(Some(claim)) = claims.get_opt("chaos").await else {
+            let Ok(Some(claim)) = claims.get_opt(claim_name).await else {
                 return false;
             };
             let Some(name) = claim.spec.and_then(|s| s.volume_name) else {
@@ -134,11 +134,11 @@ async fn provision(client: &Client, namespace: &str) -> Volume {
     )
     .await;
 
-    pods.delete("chaos", &DeleteParams::default())
+    pods.delete(claim_name, &DeleteParams::default())
         .await
         .expect("delete the pod");
     until("the pod is gone", Duration::from_secs(300), async || {
-        matches!(pods.get_opt("chaos").await, Ok(None))
+        matches!(pods.get_opt(claim_name).await, Ok(None))
     })
     .await;
     found.expect("a volume")
@@ -177,16 +177,31 @@ async fn agents(client: &Client, run: bool) {
     .await;
 }
 
+/// Who is running when DRBD first finds the two copies apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// The agents: they reconnect the peers and see DRBD call split-brain.
+    ByTheAgents,
+    /// Nobody: both sides are StandAlone before any agent is back.
+    WithNoAgent,
+}
+
 /// Two copies written apart, which quorum forbids, so it is forced by hand.
 /// Neither may be overwritten until spec.resolve names a survivor.
-#[tokio::test]
-#[ignore = "needs the chaos lane's VMs"]
-async fn split_brain_discards_nothing_until_resolved() {
+async fn split_brain(claim: &str, found: Found) {
     let client = Client::try_default().await.expect("a cluster");
-    let volume = provision(&client, &env("R_DRBD_CHAOS_NS")).await;
+    let volume = provision(&client, &env("R_DRBD_CHAOS_NS"), claim).await;
     let name = volume.metadata.name.clone().expect("a name");
     let assignment = volume.spec.assignment.expect("an assignment");
+    assert!(
+        assignment.replicas.iter().any(|r| r.role != Role::Diskful),
+        "three nodes, so one is the tiebreaker"
+    );
     let device = format!("of=/dev/drbd{}", assignment.minor.expect("a minor"));
+    let id = |node: &str| {
+        let replica = assignment.replicas.iter().find(|r| r.node == node);
+        replica.expect("a replica").node_id.to_string()
+    };
 
     agents(&client, false).await;
     for ((node, _), letter) in VGS.into_iter().zip(["A", "B"]) {
@@ -202,11 +217,16 @@ async fn split_brain_discards_nothing_until_resolved() {
         on(node, &["sh", "-c", &script]).await;
         drbdsetup(node, &["secondary", &name]).await;
     }
-    assert!(
-        assignment.replicas.iter().any(|r| r.role != Role::Diskful),
-        "three nodes, so one is the tiebreaker"
-    );
-    // The agents reconnect the peers and see DRBD call split-brain.
+    if found == Found::WithNoAgent {
+        drbdsetup("node1", &["connect", &name, &id("node2")]).await;
+        drbdsetup("node2", &["connect", &name, &id("node1")]).await;
+        until("both StandAlone", Duration::from_secs(120), async || {
+            let one = drbdsetup("node1", &["status", &name]).await;
+            let two = drbdsetup("node2", &["status", &name]).await;
+            one.contains("StandAlone") && two.contains("StandAlone")
+        })
+        .await;
+    }
     agents(&client, true).await;
 
     let volumes: Api<Volume> = Api::all(client.clone());
@@ -251,4 +271,16 @@ async fn split_brain_discards_nothing_until_resolved() {
             "{node} after the resync"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "needs the chaos lane's VMs"]
+async fn split_brain_discards_nothing_until_resolved() {
+    split_brain("split", Found::ByTheAgents).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the chaos lane's VMs"]
+async fn split_brain_found_with_no_agent_is_still_reported() {
+    split_brain("split-unseen", Found::WithNoAgent).await;
 }
