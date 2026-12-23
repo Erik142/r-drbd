@@ -19,6 +19,8 @@ const SYSTEM: &str = "r-drbd-system";
 const VGS: [(&str, &str); 2] = [("node1", "ci-devices"), ("node2", "ci-vg")];
 /// Where the markers go, in MiB: past what XFS has written on a 1 GiB volume.
 const MARKER_MIB: u32 = 512;
+/// How long a status from before the agents left may outlive their return.
+const STALE_GRACE: Duration = Duration::from_secs(15);
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
@@ -186,6 +188,30 @@ enum Found {
     WithNoAgent,
 }
 
+/// Waits for SplitBrain; returns how long the volume still said Ready.
+async fn until_split_reported(volumes: &Api<Volume>, name: &str) -> Duration {
+    let start = Instant::now();
+    let mut ready_for = Duration::ZERO;
+    loop {
+        let v = volumes.get(name).await.expect("the volume");
+        if condition(&v, types::SPLIT_BRAIN) {
+            println!(
+                "ok: SplitBrain is True after {} s",
+                start.elapsed().as_secs()
+            );
+            return ready_for;
+        }
+        if condition(&v, types::READY) {
+            ready_for = start.elapsed();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(300),
+            "timed out waiting for: SplitBrain is True"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Two copies written apart, which quorum forbids, so it is forced by hand.
 /// Neither may be overwritten until spec.resolve names a survivor.
 async fn split_brain(claim: &str, found: Found) {
@@ -227,16 +253,21 @@ async fn split_brain(claim: &str, found: Found) {
         })
         .await;
     }
-    agents(&client, true).await;
-
     let volumes: Api<Volume> = Api::all(client.clone());
-    until("SplitBrain is True", Duration::from_secs(300), async || {
-        volumes
-            .get(&name)
-            .await
-            .is_ok_and(|v| condition(&v, types::SPLIT_BRAIN))
-    })
-    .await;
+    // Nothing updates the status with no agent, so this is only reported.
+    let stale = volumes.get(&name).await.expect("the volume");
+    println!("Ready with no agent: {}", condition(&stale, types::READY));
+    agents(&client, true).await;
+    let ready_for = until_split_reported(&volumes, &name).await;
+    println!(
+        "Ready for {} s after the agents came back",
+        ready_for.as_secs()
+    );
+    assert!(
+        ready_for < STALE_GRACE,
+        "Ready for {} s with the copies apart",
+        ready_for.as_secs()
+    );
     // Long enough for several passes to have done harm.
     tokio::time::sleep(Duration::from_secs(60)).await;
     let v = volumes.get(&name).await.expect("the volume");
