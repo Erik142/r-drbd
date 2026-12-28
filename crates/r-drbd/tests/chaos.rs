@@ -9,7 +9,7 @@ use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::{Api, Client};
-use model::condition::{is_true, types};
+use model::condition::{get, is_true, types};
 use model::{Role, Volume};
 use serde_json::json;
 use tokio::process::Command;
@@ -314,4 +314,35 @@ async fn split_brain_discards_nothing_until_resolved() {
 #[ignore = "needs the chaos lane's VMs"]
 async fn split_brain_found_with_no_agent_is_still_reported() {
     split_brain("split-unseen", Found::WithNoAgent).await;
+}
+
+/// An agent that stops renewing its Lease can report nothing, so the
+/// controller has to take Ready away itself, after the 40 s it waits.
+#[tokio::test]
+#[ignore = "needs the chaos lane's VMs"]
+async fn volume_is_not_ready_once_its_agents_are_silent() {
+    let client = Client::try_default().await.expect("a cluster");
+    let volume = provision(&client, &env("R_DRBD_CHAOS_NS"), "silent").await;
+    let name = volume.metadata.name.expect("a name");
+    let volumes: Api<Volume> = Api::all(client.clone());
+
+    agents(&client, false).await;
+    until("Ready is False", Duration::from_secs(60), async || {
+        volumes.get(&name).await.is_ok_and(|v| {
+            v.status.is_some_and(|s| {
+                get(&s.conditions, types::READY)
+                    .is_some_and(|c| c.status == "False" && c.reason == "NodeUnreachable")
+            })
+        })
+    })
+    .await;
+
+    agents(&client, true).await;
+    until("Ready again", Duration::from_secs(300), async || {
+        volumes
+            .get(&name)
+            .await
+            .is_ok_and(|v| condition(&v, types::READY))
+    })
+    .await;
 }
