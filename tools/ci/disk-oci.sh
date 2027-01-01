@@ -7,6 +7,8 @@ set -euo pipefail
 ORAS_VERSION=1.4.0
 ORAS_SHA256=d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
 : "${DISK_REPO:?}"
+# Registry references are lowercase only; a repository owner need not be.
+DISK_REPO=${DISK_REPO,,}
 bin=${RUNNER_TEMP:-/tmp}/oras-$ORAS_VERSION
 oras=$bin/oras
 
