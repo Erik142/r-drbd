@@ -107,6 +107,16 @@ fn condition(v: &Volume, kind: &str) -> bool {
         .is_some_and(|s| is_true(&s.conditions, kind))
 }
 
+/// The checksum of a node's copy, read from its backing LV: short of the
+/// end, where each copy keeps its own DRBD metadata.
+async fn backing_sum(node: &str, vg: &str, volume: &str) -> String {
+    let script = format!(
+        "set -o pipefail; dd if=/dev/{vg}/{volume} bs=1M count=1000 iflag=direct status=none | sha256sum"
+    );
+    // A failed read must fail the test, not sum as empty on both nodes.
+    on(node, &["bash", "-c", &script]).await
+}
+
 /// The first byte of a node's marker, read from its backing LV.
 async fn marker(node: &str, vg: &str, volume: &str) -> String {
     let script = format!(
@@ -510,6 +520,8 @@ async fn volume_survives_the_leaders_node_dying() {
     )
     .await;
 
+    // An unplanned reboot so far must not hide behind the ordered one.
+    observe::lane("same-boot", "node2").await;
     // Frozen, then reset on the way back: node2 loses its memory, as in a
     // power cut, and stays away for as long as we like.
     monitor("node2", "stop").await;
@@ -541,10 +553,7 @@ async fn volume_survives_the_leaders_node_dying() {
     delete_pod(&client, &namespace, "kill").await;
     let mut sums = Vec::new();
     for (node, vg) in VGS {
-        // Short of the end, where each copy keeps its own DRBD metadata.
-        let script =
-            format!("dd if=/dev/{vg}/{name} bs=1M count=1000 iflag=direct status=none | sha256sum");
-        sums.push(on(node, &["sh", "-c", &script]).await);
+        sums.push(backing_sum(node, vg, &name).await);
     }
     assert_eq!(sums[0], sums[1], "the copies differ");
     ledger::delete_claim(&client, &namespace, "kill").await;
@@ -566,7 +575,7 @@ fn drbd_status_tells_who_could_write() {
                         {"name": "node3", "connection-state": "Connecting"}]}]"#;
     let seen = observe::parse(json, "pvc-1").expect("the resource");
     assert!(seen.writable());
-    assert_eq!(seen.connected, ["node2"]);
+    assert!(!seen.cut_off());
     assert!(observe::parse(json, "pvc-2").is_none());
     for (from, to) in [
         ("Primary", "Secondary"),
@@ -575,6 +584,29 @@ fn drbd_status_tells_who_could_write() {
     ] {
         let seen = observe::parse(&json.replace(from, to), "pvc-1").expect("the resource");
         assert!(!seen.writable(), "{to}");
+    }
+}
+
+#[test]
+fn a_returned_replica_counts_only_once_its_peer_holds_it() {
+    let json = r#"[{"name": "pvc-1", "connections": [
+        {"name": "node2", "connection-state": "Connected",
+         "peer_devices": [{"replication-state": "Established", "peer-disk-state": "UpToDate"}]},
+        {"name": "node3", "connection-state": "Connected",
+         "peer_devices": [{"replication-state": "Established", "peer-disk-state": "Diskless"}]}]}]"#;
+    let holds = |json: &str, peer, disk| {
+        let seen = observe::parse(json, "pvc-1").expect("the resource");
+        seen.holds(peer, disk)
+    };
+    assert!(holds(json, "node2", "UpToDate"));
+    assert!(holds(json, "node3", "Diskless"));
+    assert!(!holds(json, "node1", "UpToDate"), "no such peer");
+    for (from, to) in [
+        ("Connected", "Connecting"),
+        ("Established", "SyncSource"),
+        ("UpToDate", "Outdated"),
+    ] {
+        assert!(!holds(&json.replace(from, to), "node2", "UpToDate"), "{to}");
     }
 }
 

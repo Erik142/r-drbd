@@ -57,12 +57,21 @@ async fn agent_restart_does_not_disturb_io() {
     }
     // The kernel logs every change, so none can fall between two samples.
     let fields = ["role", "conn", "disk", "pdsk", "repl", "quorum", "susp-io"];
+    let mut boot = String::new();
     for (node, since) in NODES.into_iter().zip(since) {
         let all = kernel_log(node, 0).await;
         assert!(all.contains(&writer.volume), "{node}: a blind check");
+        boot += &all;
+        boot.push('\n');
         let log = kernel_log(node, since).await;
         let changed = changes(&log, &writer.volume, &fields);
         assert!(changed.is_empty(), "{node}: DRBD changed: {changed:#?}");
+    }
+    // Bringing the volume up logged each of these, so the filter would have
+    // seen them.
+    for field in fields {
+        let seen = changes(&boot, &writer.volume, &[field]);
+        assert!(!seen.is_empty(), "the filter matches no {field} line");
     }
     let stall = max_gap(&writer.acks().await);
     println!("longest write stall over three restarts: {stall:?}");
@@ -77,6 +86,7 @@ async fn agent_restart_during_resync_keeps_it_going() {
     let writer = Writer::start("resync", "node1").await;
     let volumes: Api<Volume> = Api::all(writer.client.clone());
     let name = writer.volume.clone();
+    let before = [now("node1").await, now("node2").await];
     cut_replication(&writer.client, "node1", "node2").await;
     until("Ready is False", Duration::from_secs(90), async || {
         !is_ready(&volumes, &name).await
@@ -116,5 +126,16 @@ async fn agent_restart_during_resync_keeps_it_going() {
 
     throttle("node2", 0).await;
     until_in_sync(&volumes, &name, "node2").await;
+    // The cut and the resync logged both, so the filter would have seen them.
+    for (node, before) in ["node1", "node2"].into_iter().zip(before) {
+        let log = kernel_log(node, before).await;
+        for field in ["conn", "repl"] {
+            let seen = changes(&log, &name, &[field]);
+            assert!(
+                !seen.is_empty(),
+                "{node}: the filter matches no {field} line"
+            );
+        }
+    }
     writer.verify().await;
 }

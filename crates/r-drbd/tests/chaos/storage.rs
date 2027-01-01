@@ -5,25 +5,13 @@ use std::time::Duration;
 use kube::Api;
 use kube::api::DeleteParams;
 use model::Volume;
-use tokio::process::Command;
 
 use crate::ledger::Writer;
 use crate::observe::{
-    changes, heal_all, hold, is_ready, kernel_log, look, now, throttle, until_in_sync,
+    changes, heal_all, hold, is_ready, kernel_log, lane, look, now, throttle, until_in_sync,
 };
 use crate::restart::restart_agents;
 use crate::{delete_pod, env, on, until};
-
-/// Powers a node off and boots it with a blank data disk.
-async fn replace_disk(node: &str) {
-    let n = node.strip_prefix("node").expect("a node of the lane");
-    let status = Command::new(env("R_DRBD_CHAOS_VM"))
-        .args(["replace", n])
-        .status()
-        .await
-        .expect("replace the disk");
-    assert!(status.success(), "{node}: replace the disk");
-}
 
 /// node2 comes back with an empty disk. The Volume must not say Ready until
 /// the copy there is rebuilt in full.
@@ -40,7 +28,8 @@ async fn replaced_disk_is_rebuilt_before_ready() {
     );
     on("node1", &["sh", "-c", &bulk]).await;
 
-    replace_disk("node2").await;
+    // Powered off, and booted with a blank data disk.
+    lane("replace", "node2").await;
     heal_all().await;
     // No VG yet, so there is no second copy however long it takes.
     hold(Duration::from_secs(90), async || {
@@ -88,11 +77,20 @@ async fn fill_pool() {
     .await;
 }
 
+/// The node's kernel log lines since `since` that show the disk attaching.
+async fn attaches(node: &str, volume: &str, since: u64) -> Vec<String> {
+    let log = kernel_log(node, since).await;
+    changes(&log, volume, &["disk"])
+        .into_iter()
+        .filter(|l| l.contains("-> Attaching"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// While the pool is full the disk stays detached, also across an agent
 /// restart: attaching it again once stalled the kernel.
-async fn stays_detached(writer: &Writer, volumes: &Api<Volume>) {
+async fn stays_detached(writer: &Writer, volumes: &Api<Volume>, detached: u64) {
     let name = writer.volume.clone();
-    let detached = now("node1").await;
     let check = async || {
         assert!(!is_ready(volumes, &name).await, "Ready with a lost disk");
         let one = look("node1", &name).await.expect("the resource");
@@ -107,11 +105,7 @@ async fn stays_detached(writer: &Writer, volumes: &Api<Volume>) {
     hold(Duration::from_secs(60), check).await;
     restart_agents(&writer.client).await;
     hold(Duration::from_secs(60), check).await;
-    let log = kernel_log("node1", detached).await;
-    let attached: Vec<&str> = changes(&log, &name, &["disk"])
-        .into_iter()
-        .filter(|l| l.contains("-> Attaching"))
-        .collect();
+    let attached = attaches("node1", &name, detached).await;
     assert!(
         attached.is_empty(),
         "attached to a full pool: {attached:#?}"
@@ -143,11 +137,17 @@ async fn full_pool_loses_nothing() {
         seen.is_some_and(|s| s.disk == "Diskless")
     })
     .await;
-    stays_detached(&writer, &volumes).await;
+    let detached = now("node1").await;
+    stays_detached(&writer, &volumes, detached).await;
     println!("writes acknowledged so far: {}", writer.count().await);
 
     on("node1", &["lvremove", "-qy", "ci-devices/filler"]).await;
     until_in_sync(&volumes, &name, "node1").await;
+    let attached = attaches("node1", &name, detached).await;
+    assert!(
+        !attached.is_empty(),
+        "the filter misses the attach after recovery"
+    );
     let now_boot = on("node1", &["cat", "/proc/sys/kernel/random/boot_id"]).await;
     assert_eq!(now_boot, boot, "node1 rebooted");
     let log = kernel_log("node1", since).await;

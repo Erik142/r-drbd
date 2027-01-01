@@ -11,7 +11,7 @@ use kube::{Api, Client};
 use model::{Role, Volume};
 use serde_json::json;
 
-use crate::{VGS, create_claim, delete_pod, env, on, ready_volume, until};
+use crate::{VGS, backing_sum, create_claim, delete_pod, env, on, ready_volume, until};
 
 const ACKS: &str = "/var/tmp/chaos-acks";
 /// A record is acknowledged as "seq pod nanoseconds". The leading newline
@@ -176,7 +176,9 @@ impl Writer {
         for (node, pod) in &self.pods {
             acks += &self.acks_of(node, pod).await;
         }
-        let data = on(&node, &["cat", &format!("{}/log", self.mount)]).await;
+        // Direct, so that it comes from the disk and not the page cache.
+        let log = format!("if={}/log", self.mount);
+        let data = on(&node, &["dd", &log, "iflag=direct", "bs=1M", "status=none"]).await;
         let missing = lost(&acks, &data);
         println!("acknowledged writes: {}", acks.lines().count());
         assert!(
@@ -200,12 +202,7 @@ impl Writer {
         .await;
         let mut sums = Vec::new();
         for (node, vg) in VGS {
-            // Short of the end, where each copy keeps its own DRBD metadata.
-            let script = format!(
-                "dd if=/dev/{vg}/{} bs=1M count=1000 iflag=direct status=none | sha256sum",
-                self.volume
-            );
-            sums.push(on(node, &["sh", "-c", &script]).await);
+            sums.push(backing_sum(node, vg, &self.volume).await);
         }
         assert_eq!(sums[0], sums[1], "the copies differ");
     }

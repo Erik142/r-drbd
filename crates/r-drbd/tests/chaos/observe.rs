@@ -1,5 +1,6 @@
 //! What DRBD, the kernel and the Volume say, and faults to undo.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::Node;
@@ -9,7 +10,7 @@ use model::condition::types;
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::{condition, monitor, on, until};
+use crate::{condition, env, monitor, on, until};
 
 pub(crate) const NODES: [&str; 3] = ["node1", "node2", "node3"];
 /// How long the controller may take to withdraw Ready: the 40 s it waits on
@@ -25,14 +26,33 @@ pub(crate) struct Seen {
     pub(crate) suspended: bool,
     pub(crate) quorum: bool,
     pub(crate) disk: String,
-    /// Peers this node has a connection to.
-    pub(crate) connected: Vec<String>,
+    peers: BTreeMap<String, Peer>,
+}
+
+/// One node's view of the connection to another.
+#[derive(Debug)]
+struct Peer {
+    connection: String,
+    disk: String,
+    replication: String,
 }
 
 impl Seen {
     /// A write through this node would be acknowledged.
     pub(crate) fn writable(&self) -> bool {
         self.primary && self.quorum && !self.suspended
+    }
+
+    /// No peer is connected.
+    pub(crate) fn cut_off(&self) -> bool {
+        self.peers.values().all(|p| p.connection != "Connected")
+    }
+
+    /// `peer` is connected, replicating, and its disk is `disk`.
+    pub(crate) fn holds(&self, peer: &str, disk: &str) -> bool {
+        self.peers.get(peer).is_some_and(|p| {
+            p.connection == "Connected" && p.replication == "Established" && p.disk == disk
+        })
     }
 }
 
@@ -41,16 +61,23 @@ pub(crate) fn parse(json: &str, volume: &str) -> Option<Seen> {
     let all: Value = serde_json::from_str(json).expect("drbdsetup JSON");
     let r = all.as_array()?.iter().find(|r| r["name"] == volume)?;
     let device = &r["devices"][0];
-    let connected = r["connections"].as_array().into_iter().flatten();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let connections = r["connections"].as_array().into_iter().flatten();
+    let peer = |c: &Value| {
+        let device = &c["peer_devices"][0];
+        let peer = Peer {
+            connection: text(&c["connection-state"]),
+            disk: text(&device["peer-disk-state"]),
+            replication: text(&device["replication-state"]),
+        };
+        (text(&c["name"]), peer)
+    };
     Some(Seen {
         primary: r["role"] == "Primary",
         suspended: r["suspended"] == true,
         quorum: device["quorum"] == true,
-        disk: device["disk-state"].as_str().unwrap_or_default().to_owned(),
-        connected: connected
-            .filter(|c| c["connection-state"] == "Connected")
-            .filter_map(|c| c["name"].as_str().map(str::to_owned))
-            .collect(),
+        disk: text(&device["disk-state"]),
+        peers: connections.map(peer).collect(),
     })
 }
 
@@ -87,21 +114,32 @@ pub(crate) async fn hold(period: Duration, mut check: impl AsyncFnMut()) {
     }
 }
 
-/// Waits for Ready, and fails if it shows while the replica on `stale` is
-/// not yet UpToDate and connected again.
-pub(crate) async fn until_in_sync(volumes: &Api<Volume>, name: &str, stale: &str) {
-    let what = format!("Ready again, with {stale} in sync");
+/// Waits for Ready, and fails if it shows before the other data replica has
+/// the one on `returned` back: connected, replicating and up to date. The
+/// returned node's own view may be as stale as its status.
+pub(crate) async fn until_in_sync(volumes: &Api<Volume>, name: &str, returned: &str) {
+    let observer = if returned == "node1" {
+        "node2"
+    } else {
+        "node1"
+    };
+    // node3 holds no data, as the tiebreaker.
+    let disk = if returned == "node3" {
+        "Diskless"
+    } else {
+        "UpToDate"
+    };
+    let what = format!("Ready again, with {returned} in sync");
     until(&what, Duration::from_mins(15), async || {
         // Read first: DRBD only moves toward UpToDate from here, so a replica
         // behind now was behind when the status said Ready.
         if !is_ready(volumes, name).await {
             return false;
         }
-        let seen = look(stale, name).await;
+        let seen = look(observer, name).await;
         assert!(
-            seen.as_ref()
-                .is_some_and(|s| s.disk == "UpToDate" && !s.connected.is_empty()),
-            "Ready while the replica on {stale} is behind: {seen:?}"
+            seen.as_ref().is_some_and(|s| s.holds(returned, disk)),
+            "Ready while {observer} does not have {returned} back: {seen:?}"
         );
         true
     })
@@ -155,24 +193,26 @@ async fn nft(node: &str, rules: &str) {
     on(node, &["sh", "-c", &script]).await;
 }
 
-/// Cuts `victim` off from the other nodes. The host still reaches it, so the
-/// test goes on watching it.
-pub(crate) async fn isolate(client: &Client, victim: &str) {
-    let mut others = Vec::new();
-    for node in NODES.into_iter().filter(|n| *n != victim) {
-        others.push(address(client, node).await);
-    }
-    let others = others.join(", ");
-    nft(
-        victim,
-        &format!(
-            "table {TABLE} {{
-  chain in {{ type filter hook input priority -300; ip saddr {{ {others} }} drop; }}
-  chain out {{ type filter hook output priority -300; ip daddr {{ {others} }} drop; }}
-}}"
-        ),
-    )
-    .await;
+/// A fault the host injects: `vm-exec.sh WHAT N`.
+pub(crate) async fn lane(what: &str, node: &str) {
+    let n = node.strip_prefix("node").expect("a node of the lane");
+    let status = Command::new(env("R_DRBD_CHAOS_VM"))
+        .args([what, n])
+        .status()
+        .await
+        .expect("run the VM command");
+    assert!(status.success(), "{node}: {what}");
+}
+
+/// Cuts `victim` off from the other VMs, on the host's bridge: whatever the
+/// guests send, pod traffic included, crosses it. The host still reaches the
+/// victim, so the test goes on watching it.
+pub(crate) async fn isolate(victim: &str) {
+    lane("cut", victim).await;
+}
+
+pub(crate) async fn rejoin(victim: &str) {
+    lane("rejoin", victim).await;
 }
 
 /// Cuts only DRBD, only between `node` and `peer`.
@@ -207,6 +247,7 @@ pub(crate) async fn throttle(node: &str, bytes: u64) {
 /// Undoes what a failed test may have left, so the next one starts clean.
 pub(crate) async fn heal_all() {
     for node in NODES {
+        rejoin(node).await;
         mend(node).await;
     }
     throttle("node2", 0).await;

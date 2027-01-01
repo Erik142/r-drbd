@@ -7,7 +7,7 @@ use model::Volume;
 
 use crate::ledger::{Writer, max_gap};
 use crate::observe::{
-    NOT_READY_LIMIT, Seen, heal_all, hold, is_ready, isolate, look, mend, one_writer,
+    NOT_READY_LIMIT, Seen, heal_all, hold, is_ready, isolate, look, one_writer, rejoin,
     taint_out_of_service, untaint, until_in_sync,
 };
 use crate::{lead_from, until};
@@ -26,8 +26,17 @@ async fn cut(claim: &str, victim: &str, leader: &str) -> (Writer, Api<Volume>) {
         is_ready(&volumes, &writer.volume).await
     })
     .await;
-    isolate(&writer.client, victim).await;
+    isolate(victim).await;
     let start = Instant::now();
+    // node1 serves the API: a leader there stays, whatever is cut.
+    if leader == victim && victim != "node1" {
+        let what = "the leader has left the victim";
+        until(what, NOT_READY_LIMIT, async || {
+            let now = crate::leader(&writer.client).await;
+            now.is_some_and(|(_, on)| on != victim)
+        })
+        .await;
+    }
     until("Ready is False", NOT_READY_LIMIT, async || {
         !is_ready(&volumes, &writer.volume).await
     })
@@ -38,7 +47,7 @@ async fn cut(claim: &str, victim: &str, leader: &str) -> (Writer, Api<Volume>) {
         Duration::from_secs(60),
         async || {
             let seen = look(victim, &writer.volume).await;
-            seen.is_some_and(|s| s.connected.is_empty())
+            seen.is_some_and(|s| s.cut_off())
         },
     )
     .await;
@@ -63,10 +72,8 @@ async fn follower(claim: &str, victim: &str, leader: &str) {
         "writes stalled: {before} then {after} with two of three nodes"
     );
     println!("longest write stall: {:?}", max_gap(&writer.acks().await));
-    mend(victim).await;
-    // node2 is the data replica left when node1 was cut, node1 otherwise.
-    let stale = if victim == "node1" { "node1" } else { "node2" };
-    until_in_sync(&volumes, &writer.volume, stale).await;
+    rejoin(victim).await;
+    until_in_sync(&volumes, &writer.volume, victim).await;
     writer.verify().await;
 }
 
@@ -128,7 +135,7 @@ async fn partition_of_the_writers_node_allows_one_writer() {
     })
     .await;
 
-    mend("node2").await;
+    rejoin("node2").await;
     until_in_sync(&volumes, &writer.volume, "node2").await;
     // A stale Primary that reconnects is where a late write would slip in.
     hold(Duration::from_secs(30), async || {
