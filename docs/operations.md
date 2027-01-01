@@ -4,7 +4,7 @@
 
     kubectl get pools,volumes,snapshots
     kubectl get volume pvc-<uuid> -o yaml
-    kubectl get events --field-selector involvedObject.kind=Volume
+    kubectl -n default get events --field-selector involvedObject.kind=Volume
 
 Find the Volume of a PVC:
 
@@ -36,11 +36,11 @@ Conditions:
 | `QuorumLost` | A replica in use has no quorum; IO there is suspended until quorum returns |
 | `SplitBrain` | Two replicas diverged; the message names them |
 | `PeerUnreachable` | A DRBD connection between two running nodes does not come up; the message names both nodes, the address and the likely cause |
-| `AttachmentFailed` | A node in `spec.attachments` has no diskless replica (no free DRBD port on it, or all 32 node ids of the volume taken); `attachmentErrors` names it |
+| `AttachmentFailed` | A node in `spec.attachments` has no diskless replica (no free DRBD port on it, all 32 node ids of the volume taken, or its agent has not removed the replica evicted from it yet); `attachmentErrors` names it |
 
 Degraded reasons: `ReplicaMissing`, `ReplicaNotUpToDate`, `ReplicaDisconnected`, `NodeUnreachable`.
 A resize of a Ready volume keeps `Ready` True with reason `Resizing`.
-A volume never Ready yet stays Provisioning below its size, with `Ready` False and reason `Resizing`: a restore larger than its snapshot grows before its first Ready.
+A volume never Ready yet stays Provisioning below its size, with `Ready` False and reason `Resizing`: a restore asked for more room before its first Ready.
 A publish to a node listed in `attachmentErrors` fails at once with ResourceExhausted and that entry's message; the pod event shows it, other nodes are not affected.
 
 Logs:
@@ -138,7 +138,7 @@ The controller then:
 
 It refuses any move while:
 
-- A split brain is pending or being resolved.
+- A split brain is pending, unless the evicted node is a side of it that lost: `spec.resolve.survivor` names the other side, or the evicted node's Node object is deleted.
 - A snapshot is suspending or taking.
 - The evicted node is attached, or its replica is in use as last reported, unless its Node object is deleted: a stale agent alone does not prove the workload stopped.
 
@@ -150,7 +150,10 @@ A diskful replica is also refused while:
 - The Volume is pinned to that node (`spec.node`, or `spec.pool` on that node).
 
 A tiebreaker holds no data: it moves to another free node, or is dropped when there is none.
-A volume without one gets one again, with a `TiebreakerAdded` Event, as soon as another node is live; a node that was in `spec.evict` is not taken (the controller remembers that only until it restarts or loses the Lease, so delete the Node object of a node retired for good).
+A Ready volume without a tiebreaker gets one as soon as a node is free, with a `TiebreakerAdded` Event.
+Until then the `Ready` message says `no tiebreaker: losing either node freezes IO`.
+A cordoned node is not taken, nor is one that was in that volume's `spec.evict`, until you cordon and uncordon it.
+The controller remembers the eviction only until it restarts or loses the Lease: cordon a node you are retiring, or delete its Node object if it is gone for good.
 
 While blocked, it emits an `EvictionBlocked` Event and keeps trying.
 On success, it emits `Evicted`.
@@ -158,8 +161,11 @@ On success, it emits `Evicted`.
 Only one node per Volume moves per pass; a blocked node does not hold back the others listed.
 Local volumes (`replicas: 1`) cannot be evicted; remove the node from `spec.evict`.
 
-If the evicted node is alive, its agent takes DRBD down and keeps the LV as an orphan.
-Remove it by hand once you no longer need it.
+If the evicted node is alive, its agent takes DRBD down and keeps the LV as an old copy, named in `status.oldCopies`.
+Deleting the volume removes it too; to get the space back earlier, remove the LV by hand.
+The delete waits for a node with an old copy: if that node is dead for good, delete its Node object.
+A node that comes back after that keeps the LV, and its agent logs it: remove it by hand.
+Placed on that node again, the volume reuses the LV and syncs in full.
 
 An evicted node whose agent is down keeps its replica entry in the Volume status until the agent returns and tears the old replica down, or its Node object is deleted.
 Until then no new replica goes to that node.
@@ -181,13 +187,18 @@ Pick the node whose data wins, then:
 
     kubectl patch volume pvc-<uuid> --type merge -p '{"spec":{"resolve":{"survivor":"node1"}}}'
 
-The controller discards the data on every other diskful replica, resyncs them from the survivor, clears `spec.resolve` and emits `SplitBrainResolved`.
+The controller discards the data on every other diskful replica, resyncs them from the survivor, clears `spec.resolve` once they are connected and emits `ResolveCleared`.
 Writes on the losing replicas since the split are lost.
+Until then only the survivor can attach the volume: a publish on any other node fails, naming the split.
+
+If a losing node is dead for good, evict it as well: the split ends when its replica leaves the volume.
 
 Errors:
 
 - `InvalidSurvivor`: the survivor holds no diskful replica.
-- `ResolveWithoutSplitBrain`: there is no split brain; nothing is discarded; remove `spec.resolve`.
+
+A `spec.resolve` set while nothing is split is cleared at once and discards nothing.
+To change your mind while a losing node is away, remove `spec.resolve` or name another survivor: a node that no longer loses keeps its data.
 
 ## Replicas never connect: `PeerUnreachable`
 
@@ -262,7 +273,7 @@ While it waits:
   After 10 minutes `Ready` reads `DiscoveryIncomplete`, and one `ImageDiscoveryIncomplete` Warning Event names the silent nodes.
 - Deleting that node's Node object changes nothing.
   Deleting its Pool gives up on its copies; a Pool's deletion waits until its node answered, unless its agent is stale or its search fails, and a `DeletionWaitsForDiscovery` Warning Event on the Pool names the Snapshots it waits for.
-- CreateSnapshot answers not ready, and a restore waits.
+- CreateSnapshot answers DeadlineExceeded, and a restore waits.
 - A deleted Snapshot finishes its discovery first, then removes the copies found.
 
 A Lost Snapshot refuses restores (CreateVolume answers FailedPrecondition; a placed restore fails with `SnapshotLost`) and is never replaced: CreateSnapshot answers FailedPrecondition, so take a new snapshot under another name.
@@ -282,4 +293,4 @@ Nothing is removed or retagged; remove such an LV by hand once you no longer nee
 ## Upgrading r-drbd
 
 `kubectl apply -k deploy/base` of the new release: it carries the CRDs of that build.
-The agent DaemonSet rolls one node at a time; DRBD devices stay up while an agent restarts.
+The agent DaemonSet rolls one node at a time, and goes on once the new agent has run for 30 s; DRBD devices stay up while an agent restarts.

@@ -33,7 +33,7 @@ fn reports() {
     };
     let mut want = head("lvs");
     want.extend(v(&[
-        "lv_name,lv_path,lv_size,segtype,pool_lv,lv_active_locally,lv_device_open,zero,data_percent,chunk_size,metadata_percent,lv_health_status",
+        "lv_name,lv_path,lv_size,segtype,pool_lv,lv_active_locally,lv_device_open,zero,data_percent,chunk_size,metadata_percent,lv_health_status,lv_metadata_size",
         "vg1",
     ]));
     assert_eq!(cmd::lvs("vg1"), want);
@@ -155,6 +155,24 @@ fn changes_put_options_before_names() {
         cmd::deactivate("vg1", "pvc-1"),
         v(&["lvchange", "--config", C, "--activate", "n", "vg1/pvc-1"])
     );
+    for (writable, p, other) in [
+        (true, "rw", r#"lv_permissions="read-only""#),
+        (false, "r", r#"lv_permissions!="read-only""#),
+    ] {
+        assert_eq!(
+            cmd::set_writable("vg1", "snap-1", writable),
+            v(&[
+                "lvchange",
+                "--config",
+                C,
+                "--permission",
+                p,
+                "--select",
+                other,
+                "vg1/snap-1"
+            ])
+        );
+    }
     assert_eq!(
         cmd::change_tags("vg1", "pvc-1", &["a"], &["b", "c"]),
         v(&[
@@ -243,9 +261,6 @@ fn devices_mode_reports() {
         )
     );
     assert_eq!(cmd::pvs_all(), head("pvs", "pv_name,vg_name"));
-    let mut want = head("lvs", "lv_name,segtype,lv_size,lv_metadata_size,chunk_size");
-    want.push("vg1".into());
-    assert_eq!(cmd::thin_pools("vg1"), want);
 }
 
 #[test]

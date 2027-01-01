@@ -10,6 +10,7 @@ fn rep(node: &str, id: u8, port: u16, role: Role) -> AssignedReplica {
         pool: (role == Role::Diskful).then(|| format!("p-{node}")),
         node_id: id,
         port: Some(port),
+        address: None,
         role,
     }
 }
@@ -84,7 +85,9 @@ struct Case {
     a: Assignment,
     entries: Vec<ReplicaStatus>,
     initialized: bool,
-    split_brain: bool,
+    split: Vec<(&'static str, &'static str)>,
+    healthy: bool,
+    cordoned: Vec<&'static str>,
     snapshot: Option<&'static str>,
     stale: Vec<&'static str>,
     /// Nodes whose Node object is gone.
@@ -104,7 +107,9 @@ impl Case {
             entries: vec![up("n1", true), up("n2", false), tb("n3")],
             a,
             initialized: true,
-            split_brain: false,
+            split: Vec::new(),
+            healthy: true,
+            cordoned: Vec::new(),
             snapshot: None,
             stale: Vec::new(),
             gone: Vec::new(),
@@ -138,16 +143,23 @@ impl Case {
                 ..v.clone()
             })
             .collect();
+        let pairs = self
+            .split
+            .iter()
+            .map(|(a, b)| model::SplitPair::new(a, b))
+            .collect();
         decide(&Input {
             name: "vol",
             spec: &self.spec,
             assignment: &self.a,
             entries: &self.entries,
             initialized: self.initialized,
-            split_brain: self.split_brain,
+            split_pairs: &pairs,
+            ready: self.healthy,
             snapshot_in_progress: &|| self.snapshot.map(str::to_owned),
             fresh: &fresh,
             node_exists: &exists,
+            cordoned: &|n| self.cordoned.contains(&n),
             views: &views,
             live_nodes: &live,
             used: &self.used,
@@ -279,14 +291,6 @@ fn blocked_reasons() {
         message(&c.decide()),
         "eviction of n2 blocked: snapshot snap-1 in progress"
     );
-    let mut c = base();
-    c.spec.resolve = Some(Resolve {
-        survivor: "n1".into(),
-    });
-    assert!(message(&c.decide()).contains("spec.resolve"));
-    let mut c = base();
-    c.split_brain = true;
-    assert!(message(&c.decide()).contains("split brain"));
     // The other diskful replica is stale, or not UpToDate.
     let mut c = base();
     c.stale = vec!["n1"];
@@ -522,17 +526,47 @@ fn tiebreaker_moves_or_goes() {
     c.entries[2].in_use = true;
     assert_eq!(message(&c.decide()), "eviction of n3 blocked: in use on n3");
     c.entries[2].in_use = false;
-    // Resolve, split brain and a snapshot round still block.
-    c.split_brain = true;
-    assert!(message(&c.decide()).contains("split brain"));
-    c.split_brain = false;
+    // A split of the others and a snapshot round still block.
+    c.split = vec![("n1", "n2")];
+    assert_eq!(
+        message(&c.decide()),
+        "eviction of n3 blocked: split brain between n1 and n2"
+    );
+    c.split.clear();
     c.snapshot = Some("s");
     assert!(message(&c.decide()).contains("snapshot s in progress"));
-    c.snapshot = None;
-    c.spec.resolve = Some(Resolve {
-        survivor: "n1".into(),
-    });
-    assert!(message(&c.decide()).contains("spec.resolve"));
+}
+
+/// Evicting a side of a split discards its data.
+#[test]
+fn a_split_side_leaves_only_once_the_other_is_chosen() {
+    let resolve = |n: &str| Some(Resolve { survivor: n.into() });
+    let mut c = Case::new(&["n2"]);
+    c.split = vec![("n1", "n2")];
+    assert_eq!(
+        message(&c.decide()),
+        "eviction of n2 blocked: split brain between n1 and n2; set spec.resolve.survivor first"
+    );
+    c.spec.resolve = resolve("n2");
+    assert_eq!(
+        message(&c.decide()),
+        "eviction of n2 blocked: n2 is the survivor of spec.resolve"
+    );
+    c.spec.resolve = resolve("n1");
+    assert!(matches!(c.decide(), Step::Move { .. }));
+    // Its agent dead with it.
+    c.stale = vec!["n2"];
+    assert!(matches!(c.decide(), Step::Move { .. }));
+    // A deleted Node says the same without a resolve.
+    c.spec.resolve = None;
+    c.gone = vec!["n2"];
+    assert!(matches!(c.decide(), Step::Move { .. }));
+    // A pair without n2 stays split after the move.
+    c.split = vec![("n1", "n2"), ("n1", "n4")];
+    assert_eq!(
+        message(&c.decide()),
+        "eviction of n2 blocked: split brain between n1 and n4"
+    );
 }
 
 #[test]
@@ -560,14 +594,14 @@ fn orphans() {
     );
 }
 
-fn restored(s: Step) -> (Assignment, String) {
+fn added(s: Step) -> (String, Assignment) {
     match s {
-        Step::Restore { next, event } => (next, event),
-        other => panic!("not a restore: {other:?}"),
+        Step::AddTiebreaker { node, next } => (node, next),
+        other => panic!("no tiebreaker added: {other:?}"),
     }
 }
 
-/// n1 and n2 diskful, no tiebreaker.
+/// n1 and n2 diskful, no tiebreaker, nothing to evict.
 fn without_tiebreaker() -> Case {
     let mut c = Case::new(&[]);
     c.a.replicas.retain(|r| r.role == Role::Diskful);
@@ -577,19 +611,44 @@ fn without_tiebreaker() -> Case {
 }
 
 #[test]
-fn a_settled_volume_without_a_tiebreaker_gets_one() {
+fn a_missing_tiebreaker_is_added() {
     let c = without_tiebreaker();
-    let (next, event) = restored(c.decide());
-    // n3 and n5 hold no pool of the tier and carry no load: n3 sorts first.
-    assert_eq!(event, "tiebreaker of vol added on n3");
-    let t = next.replicas.last().unwrap();
-    assert_eq!(
-        (t.node.as_str(), t.node_id, t.pool.as_deref(), t.role),
-        ("n3", 2, None, Role::Tiebreaker)
-    );
-    // The DRBD parameters and the data replicas stay.
+    let (node, next) = added(c.decide());
+    // n4 has a Pool of the tier, n3 and n5 have none.
+    assert_eq!(node, "n3");
+    assert_eq!(next.replicas.len(), 3);
+    // The DRBD parameters stay.
     assert_eq!((next.minor, &next.secret), (c.a.minor, &c.a.secret));
     assert_eq!(next.replicas[..2], c.a.replicas[..]);
+    assert_eq!(next.replicas[2], rep("n3", 2, 11000, Role::Tiebreaker));
+
+    // One that has it, and a local volume, need nothing.
+    assert_eq!(Case::new(&[]).decide(), Step::Idle);
+    let mut local = without_tiebreaker();
+    local.spec.replicas = 1;
+    local.a.replicas.truncate(1);
+    assert_eq!(local.decide(), Step::Idle);
+}
+
+#[test]
+fn a_missing_tiebreaker_waits() {
+    type Change = fn(&mut Case);
+    let cases: [(&str, Change); 4] = [
+        ("not Ready", |c| c.healthy = false),
+        ("split brain", |c| c.split = vec![("n1", "n2")]),
+        ("snapshot round", |c| c.snapshot = Some("s1")),
+        ("no free node", |c| {
+            c.ready.truncate(4);
+            c.cordoned = vec!["n3"];
+            // Its agent still holds an old replica.
+            c.entries.push(tb("n4"));
+        }),
+    ];
+    for (what, change) in cases {
+        let mut c = without_tiebreaker();
+        change(&mut c);
+        assert_eq!(c.decide(), Step::Idle, "{what}");
+    }
 }
 
 #[test]
@@ -602,7 +661,7 @@ fn no_live_node_no_tiebreaker() {
     c.stale = vec!["n3"];
     assert_eq!(c.decide(), Step::Idle);
     c.stale.clear();
-    assert!(matches!(c.decide(), Step::Restore { .. }));
+    assert!(matches!(c.decide(), Step::AddTiebreaker { .. }));
 }
 
 #[test]
@@ -611,9 +670,9 @@ fn a_tiebreaker_waits_for_a_quiet_volume() {
     c.initialized = false;
     assert_eq!(c.decide(), Step::Idle);
     c.initialized = true;
-    c.split_brain = true;
+    c.split = vec![("n1", "n2")];
     assert_eq!(c.decide(), Step::Idle);
-    c.split_brain = false;
+    c.split.clear();
     c.snapshot = Some("snap");
     assert_eq!(c.decide(), Step::Idle);
     c.snapshot = None;
@@ -650,7 +709,7 @@ fn an_evicted_node_never_gets_the_tiebreaker() {
     c.evicted = ["n3".to_owned()].into();
     assert_eq!(c.decide(), Step::Idle);
     c.ready.push("n5".into());
-    let (next, event) = restored(c.decide());
-    assert_eq!(event, "tiebreaker of vol added on n5");
+    let (node, next) = added(c.decide());
+    assert_eq!(node, "n5");
     assert_eq!(next.replicas.last().unwrap().node, "n5");
 }

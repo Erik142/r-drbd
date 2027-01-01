@@ -259,15 +259,21 @@ pub mod argv {
         a(&["drbdadm", "resize", &vol(res)])
     }
 
-    pub fn disconnect(res: &str) -> Vec<String> {
-        a(&["drbdadm", "disconnect", res])
+    pub fn disconnect_peer(res: &str, peer: &str) -> Vec<String> {
+        a(&["drbdadm", "disconnect", &format!("{res}:{peer}")])
     }
 
-    pub fn connect_discard(res: &str) -> Vec<String> {
-        a(&["drbdadm", "connect", "--discard-my-data", res])
+    /// The flag outlasts a reconnect: only a handshake that uses it, or
+    /// del-peer, ends it.
+    pub fn connect_discard(res: &str, peer: &str) -> Vec<String> {
+        a(&[
+            "drbdadm",
+            "connect",
+            "--discard-my-data",
+            &format!("{res}:{peer}"),
+        ])
     }
 
-    /// One connection only: the survivor may be connected to others.
     pub fn connect_peer(res: &str, peer: &str) -> Vec<String> {
         a(&["drbdadm", "connect", &format!("{res}:{peer}")])
     }
@@ -318,21 +324,47 @@ pub fn slot_holders(stdout: &str) -> Result<Vec<u8>, String> {
 /// the range the controller assigns.
 pub const UNUSED_MINOR: u32 = *model::keys::MINOR_RANGE.end() + 1;
 
-/// The DRBD device size in bytes from dump-md output: the size the
-/// device had when this metadata was last written.
-pub fn la_size(dump_md: &str) -> Result<u64, String> {
-    let sectors = dump_md
+/// The superblock fields of dump-md output, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Md {
+    /// The DRBD device size when this metadata was last written: where the
+    /// data ends.
+    pub la_bytes: u64,
+    pub md_bytes: u64,
+}
+
+/// One `key value;` line of dump-md output, in bytes; `key` may be one of
+/// its comment lines.
+fn md_sectors(dump: &str, key: &str) -> Result<u64, String> {
+    let sectors = dump
         .lines()
-        .find_map(|l| l.trim().strip_prefix("la-size-sect "))
-        .and_then(|v| v.trim().strip_suffix(';'))
-        .ok_or("no la-size-sect in the superblock dump")?
-        .trim()
+        .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(' '))
+        .map(|v| v.trim().trim_end_matches(';').trim())
+        .ok_or_else(|| format!("no {key} in the superblock dump"))?
         .parse::<u64>()
-        .map_err(|e| format!("la-size-sect: {e}"))?;
+        .map_err(|e| format!("{key}: {e}"))?;
     match sectors.checked_mul(512) {
-        Some(0) => Err("la-size-sect is 0: the metadata was never attached".to_owned()),
+        Some(0) => Err(format!("{key} is 0")),
         Some(b) => Ok(b),
-        None => Err(format!("la-size-sect {sectors} out of range")),
+        None => Err(format!("{key} {sectors} out of range")),
+    }
+}
+
+pub fn parse_md(dump: &str) -> Result<Md, String> {
+    let la_bytes = md_sectors(dump, "la-size-sect")
+        .map_err(|e| format!("{e}: the metadata was never attached"))?;
+    let md_bytes = md_sectors(dump, "# md_size_sect")?;
+    Ok(Md { la_bytes, md_bytes })
+}
+
+/// dump-md reads the whole bitmap: measured up to 4 s per TiB of LV, so
+/// 15 s per TiB leaves room for slower disks.
+pub fn dump_md_mode(lv_bytes: u64) -> ExecMode {
+    let tib = lv_bytes.div_ceil(1 << 40);
+    ExecMode::Timeout {
+        wait: Duration::from_secs(60 + 15 * tib),
+        term: Duration::from_secs(10),
+        kill: Duration::from_secs(5),
     }
 }
 
@@ -363,7 +395,6 @@ pub struct FileInputs<'a> {
     pub assignment: &'a Assignment,
     /// Backing LV path when this replica is diskful.
     pub backing: Option<&'a str>,
-    pub addresses: &'a BTreeMap<String, IpAddr>,
     pub chunk_bytes: Option<u64>,
     pub access_mode: model::AccessMode,
 }
@@ -385,16 +416,19 @@ pub fn peers<'a>(a: &'a Assignment, me: &'a AssignedReplica) -> Vec<&'a Assigned
         .collect()
 }
 
-pub(crate) fn socket(
-    node: &str,
-    port: Option<u16>,
-    addresses: &BTreeMap<String, IpAddr>,
-) -> Result<SocketAddr, String> {
-    let ip = addresses
-        .get(node)
-        .ok_or_else(|| format!("node {node} has no InternalIP"))?;
-    let port = port.ok_or_else(|| format!("assignment has no port for node {node}"))?;
-    Ok(SocketAddr::new(*ip, port))
+pub(crate) fn socket(r: &AssignedReplica) -> Result<SocketAddr, String> {
+    let node = &r.node;
+    let ip = r
+        .address
+        .as_deref()
+        .ok_or_else(|| format!("assignment has no address for node {node}: no InternalIP?"))?;
+    let ip = ip
+        .parse()
+        .map_err(|e| format!("address {ip:?} of node {node}: {e}"))?;
+    let port = r
+        .port
+        .ok_or_else(|| format!("assignment has no port for node {node}"))?;
+    Ok(SocketAddr::new(ip, port))
 }
 
 /// The resource as this node sees it: itself and the peers it connects to.
@@ -411,7 +445,7 @@ pub fn resource<'a>(i: &'a FileInputs<'a>) -> Result<FileResource<'a>, String> {
         Ok(FileHost {
             name: &r.node,
             node_id: r.node_id,
-            address: socket(&r.node, r.port, i.addresses)?,
+            address: socket(r)?,
             disk,
             // An attachment's client must not decide quorum ties; the
             // assigned tiebreaker and diskful replicas may.
@@ -512,20 +546,35 @@ impl ResFiles {
     pub fn install(&self, res: &str) -> Result<(), String> {
         let (from, to) = (self.candidate_path(res), self.path(res));
         std::fs::rename(&from, &to).map_err(|e| format!("install {}: {e}", to.display()))?;
-        std::fs::File::open(&self.dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| format!("sync {}: {e}", self.dir.display()))
+        self.sync_dir()
     }
 
+    /// The directory sync keeps a power cut from bringing the file back,
+    /// once its minor and ports are free for other volumes.
     pub fn remove(&self, res: &str) -> Result<(), String> {
+        let mut removed = false;
         for p in [self.path(res), self.candidate_path(res)] {
             match std::fs::remove_file(&p) {
-                Ok(()) => {}
+                Ok(()) => removed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("remove {}: {e}", p.display())),
             }
         }
-        Ok(())
+        if removed { self.sync_dir() } else { Ok(()) }
+    }
+
+    /// Renames an installed file out of drbdadm's include.
+    pub fn set_aside(&self, res: &str) -> Result<PathBuf, String> {
+        let (from, to) = (self.path(res), self.dir.join(format!("{res}.res.orphan")));
+        std::fs::rename(&from, &to).map_err(|e| format!("rename {}: {e}", from.display()))?;
+        self.sync_dir()?;
+        Ok(to)
+    }
+
+    fn sync_dir(&self) -> Result<(), String> {
+        std::fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("sync {}: {e}", self.dir.display()))
     }
 
     pub fn dir(&self) -> &Path {
@@ -839,17 +888,6 @@ fn on_line(tracker: &Mutex<Tracker>, notify: &Notify, line: &str) -> Option<Stri
         Err(e) => return Some(format!("{e}: {line}")),
     }
     None
-}
-
-/// The InternalIP of a Node, the DRBD address.
-pub fn internal_ip(node: &k8s_openapi::api::core::v1::Node) -> Option<IpAddr> {
-    node.status
-        .as_ref()?
-        .addresses
-        .as_ref()?
-        .iter()
-        .filter(|a| a.type_ == "InternalIP")
-        .find_map(|a| a.address.parse().ok())
 }
 
 #[cfg(test)]

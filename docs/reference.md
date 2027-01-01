@@ -54,8 +54,8 @@ Spec:
 | `evict` | []string | Nodes whose replica must move, 32 at most; see [Operations](operations.md) |
 | `source.snapshot` | string | Snapshot to restore from; immutable |
 | `source.snapshotUid` | string | That Snapshot's uid, written by the CSI driver; immutable. A Snapshot of the name with another uid counts as absent; a source without a uid restores nothing |
-| `resolve.survivor` | string | Split brain resolution; cleared when done |
-| `assignment` | object | Written by the controller: replicas with node, pool, node id, port and role (diskful, diskless, tiebreaker), DRBD minor and secret. Do not edit: an entry keeps its node id and port, a diskful one its role and pool, and a diskful one leaves only through `evict` |
+| `resolve.survivor` | string | Split brain resolution; cleared once nothing is split |
+| `assignment` | object | Written by the controller: replicas with node, pool, node id, port, address and role (diskful, diskless, tiebreaker), DRBD minor and secret. Do not edit: an entry keeps its node id and port, a diskful one its role and pool, and a diskful one leaves only through `evict` |
 
 Status:
 
@@ -68,12 +68,14 @@ Status:
 | `nodes` | Comma separated diskful nodes |
 | `initializedAt` | First time the volume was Ready |
 | `fileSystem` | File system the node plugin created or inherited |
-| `attachmentErrors[]` | Attached nodes without a diskless replica: `node`, `reason` (NoPort, TooManyPeers), `message`; an entry goes once the node has a replica or is unpublished |
+| `splitPairs[]` | Replica pairs in split brain: `a`, `b`; the `SplitBrain` condition says the same in words |
+| `attachmentErrors[]` | Attached nodes without a diskless replica: `node`, `reason` (NoPort, TooManyPeers, Departing), `message`; an entry goes once the node has a replica or is unpublished |
+| `oldCopies[]` | Nodes that keep an LV of the volume from a replica that left them: `node`, `pools`; deleting the volume removes those LVs too |
 | `observedGeneration` | Spec generation the controller last wrote status for |
-| `replicas[]` | `node`, `present`, `diskState`, `syncPercent`, `peers`, `inUse`, `quorum`, `devicePath`, `allocatedBytes`, `sizeBytes`, `observedGeneration`, `lastError`, `unreachablePeers` |
+| `replicas[]` | `node`, `present`, `diskState`, `syncPercent`, `peers`, `inUse`, `quorum`, `devicePath`, `allocatedBytes`, `sizeBytes`, `observedGeneration`, `lastError`, `restoredFrom`, `unreachablePeers` |
 | `replicas[].unreachablePeers[]` | Stuck DRBD connections from this node: `node`, `address`, `port`, `since`, `result` (Refused, Filtered, TimedOut, Accepted, Failed), `probedAt`, `error`, `peerRun` (the peer agent run probed) |
 
-Finalizer `r-drbd.io/volume` holds deletion until every replica is removed.
+Finalizer `r-drbd.io/volume` holds deletion until every replica and every old copy is removed, except on nodes whose Node object is deleted.
 
 ## Snapshot
 
@@ -95,7 +97,7 @@ A snapshot over the limit ends Failed before any IO is suspended.
 | `status.phaseSince` | When the current phase began |
 | `status.sourceReplicas` | The source Volume's replicas, written on the way into Taking |
 | `status.copiesIdentical` | Written once every holder acked a digest: true when all match. Absent while pending |
-| `status.acks[]` | Per node: `node`, `phase`, `ok`, `error`, and from its successful take `takenPool`, `lvBytes`, `allocatedBytes`, `lvCreatedAt` (when LVM created the snapshot LV), `tagSizeBytes` and `tagSourceReplicas` (what the take wrote in the LV's tag; a holder ack without them is no holder copy); after Ready, `digest` (hex sha256 over the sha256 of each 4 MiB chunk) and `digestBytes` (the range, the DRBD device size from the copy's metadata). Every later ack copies them. A `Discovering` answer: `searchedPools` (the uid of every Pool of the node), `phaseSince` (the `phaseSince` of the discovery it answers; an answer to an earlier one counts for nothing), `found`, and for a copy found `takenPool`, `lvBytes`, `lvCreatedAt`, `tagSizeBytes` and `tagSourceReplicas` (what its tag records); a found answer is a holder ack from then on, the others go once the phase moves on |
+| `status.acks[]` | Per node: `node`, `phase`, `ok`, `error`, and from its successful take `takenPool`, `lvBytes`, `allocatedBytes`, `lvCreatedAt` (when LVM created the snapshot LV), `tagSizeBytes` and `tagSourceReplicas` (what the take wrote in the LV's tag; a holder ack without them is no holder copy); after Ready, `digest` (hex sha256 over the sha256 of each 4 MiB chunk) and `digestBytes` (the range, the source's DRBD device size; the copy holds only zeroes after it). Every later ack copies them. A `Discovering` answer: `searchedPools` (the uid of every Pool of the node), `phaseSince` (the `phaseSince` of the discovery it answers; an answer to an earlier one counts for nothing), `found`, and for a copy found `takenPool`, `lvBytes`, `lvCreatedAt`, `tagSizeBytes` and `tagSourceReplicas` (what its tag records); a found answer is a holder ack from then on, the others go once the phase moves on |
 | `status.lastError` | Why it waits in Pending, or why it failed |
 | `status.conditions` | `Ready` |
 | `status.observedGeneration` | Spec generation the controller last wrote status for |
@@ -161,7 +163,6 @@ Volume `Ready`:
 | `UnsupportedRestore` | Replica count differs from the snapshot's node count, or the snapshot was taken before snapshot LV tags |
 | `RestoreNodeConflict` | Pins point away from the snapshot |
 | `InvalidSurvivor` | `spec.resolve.survivor` holds no diskful replica |
-| `ResolveWithoutSplitBrain` | `spec.resolve` is set but there is no split brain; the status of `Ready` is kept; remove `spec.resolve` |
 | `Deleting` | Being removed |
 
 Volume `Degraded`: `ReplicaMissing`, `ReplicaNotUpToDate`, `ReplicaDisconnected`, `NodeUnreachable`; False: `AllReplicasUpToDate`, or `Provisioning` before the first Ready.
@@ -184,16 +185,18 @@ Volume `PeerUnreachable`:
 
 Snapshot `Ready`: True with reason `Ready`; False with the phase as reason (`Pending`, `Suspending`, `Taking`, ..., `Failed`, `Deleting`, `Discovering`) and `lastError` as message; `DiscoveryIncomplete` once a discovery waited 10 minutes for a node, named in the message; Lost with `SnapshotLost` (no copy found) or `TagsDisagree` (the copies' tags differ).
 
-Pool `Available`: `ThinPoolReady`, `ThinPoolUnavailable`, `ZeroingDisabled`, `InvalidName`, `LvmUnsupported` (host LVM older than 2.03.03); devices mode also `DeviceNotEmpty`, `DeviceBusy`, `DeviceMissing`, `NotADisk`, `VolumeGroupNotOwned`, `Building` (a build step failed, named in the message; a failed growth step keeps the Pool Available and puts the error in the message).
+Pool `Available`: `ThinPoolReady`, `ThinPoolUnavailable`, `ThinPoolShared`, `ZeroingDisabled`, `InvalidName`, `LvmUnsupported` (host LVM older than 2.03.03); devices mode also `DeviceNotEmpty`, `DeviceBusy`, `DeviceMissing`, `NotADisk`, `VolumeGroupNotOwned`, `Building` (a build step failed, named in the message; a failed growth step keeps the Pool Available and puts the error in the message).
 
 Pool `Released`: `Removed` (True: thin pool, VG and PV labels removed), `RemoveBlocked` (False: something else is in the VG, the VG is not the Pool's, or it misses a PV; nothing removed), `RemoveFailed` (False: an LVM command failed, retried on the next pass).
 
 Pool Events: `DeviceNotUsable` (Warning: an appended path is not blank and stays out of the pool), `PoolNotGrown` (Warning: a growth step failed, or the metadata maximum leaves VG space out of the pool), `ImageOrphanLv` (Warning, once per LV: a snapshot LV whose tag names a uid no Snapshot has or does not parse, or with no tag and named by no ack; left alone), `DeletionWaitsForDiscovery` (Warning, once per change: a deleting Pool waits for its node's answer to the discovery of the Snapshots named).
 
-Volume Events: `Evicted`, `EvictionBlocked`, `TiebreakerAdded`, `SplitBrainResolved`, `PeerUnreachable` (Warning), `PeersReachable`, `AttachmentFailed` (Warning, once per distinct message), `StatusApplyFailed` (Warning, once per error kind until an apply succeeds), `DuplicateAssignment` (Warning on each holder of a minor or port held twice; never rewritten).
+Volume Events: `Evicted`, `EvictionBlocked`, `TiebreakerAdded`, `ResolveCleared`, `PeerUnreachable` (Warning), `PeersReachable`, `AttachmentFailed` (Warning, once per distinct message), `StatusApplyFailed` (Warning, once per error kind until an apply succeeds), `DuplicateAssignment` (Warning on each holder of a minor or port held twice; never rewritten).
 Node Events, with auto-fence: `NodeFenced`, `NodeUnfenced`, `FenceBlocked` (Warning, once per reason).
 
 Snapshot Events: `ImageCopiesDiffer` (Warning, once when `copiesIdentical` is written false; names each holder's digest), `SnapshotLvConflict` (Warning, from a node's agent: an LV of the snapshot LV's name without this Snapshot's uid tag; the round fails and the LV stays), `ImageDiscoveryIncomplete` (Warning, once when a discovery has waited 10 minutes; names the silent nodes), `ImageLost` (Warning, once when a discovery ends Lost).
+
+Node Events: `GracefulShutdownOff` (Warning: kubelet holds no shutdown delay lock), `HostDrbdUnits` (Warning: the host's own DRBD units are loaded), `DrbdModuleMissing` (Warning: no DRBD module; the node serves without replication).
 
 ## CSI driver
 
@@ -213,7 +216,7 @@ Topology key: `r-drbd.io/node`, on local volumes only.
 ## Command line
 
     r-drbd controller [--csi-endpoint URL] [--namespace NS] [--identity ID] [--auto-fence] [--fence-grace-secs N]
-    r-drbd agent --node NAME [--csi-endpoint URL] [--namespace NS] [--res-dir DIR]
+    r-drbd agent --node NAME [--csi-endpoint URL] [--namespace NS] [--res-dir DIR] [--pod NAME]
     r-drbd crds
 
 | Flag | Env | Default |
@@ -224,6 +227,7 @@ Topology key: `r-drbd.io/node`, on local volumes only.
 | `--auto-fence` (controller) | `R_DRBD_AUTO_FENCE` | off; taints a dead node out-of-service, see operations |
 | `--fence-grace-secs` (controller) | `R_DRBD_FENCE_GRACE_SECS` | `20` |
 | `--node` (agent) | `NODE_NAME` | required |
+| `--pod` (agent) | `POD_NAME` | none; the agent's own pod, read at shutdown on hosts without systemd |
 | `--res-dir` (agent) | `R_DRBD_RES_DIR` | `/var/lib/r-drbd` |
 
 Other environment:
@@ -254,6 +258,7 @@ Other environment:
 | DRBD resource name, LV name | Volume name |
 | Snapshot LV name | `<volume>+<snapshot>` |
 | Snapshot LV tag | `r-drbd.snap.<snapshot uid>.<size bytes>.<source replicas>`, set by the lvcreate |
+| Snapshot LV cleaning tags | `r-drbd.cleaning.<bytes>` while its old DRBD metadata is being zeroed, `r-drbd.clean.<bytes>` once done: the byte where the data ends |
 | Resource files | `/var/lib/r-drbd/<volume>.res` |
 | Include file | `/etc/drbd.d/r-drbd.res` |
 | CSI socket | `/var/lib/kubelet/plugins/r-drbd.io/csi.sock` |

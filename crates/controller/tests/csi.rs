@@ -13,8 +13,9 @@ use csi::v1::volume_capability::{AccessMode, AccessType, BlockVolume, MountVolum
 use csi::v1::volume_content_source::{SnapshotSource, Type as SourceType};
 use csi::v1::{
     CapacityRange, ControllerExpandVolumeRequest, ControllerPublishVolumeRequest,
-    CreateSnapshotRequest, CreateVolumeRequest, GetCapacityRequest, Topology, TopologyRequirement,
-    ValidateVolumeCapabilitiesRequest, VolumeCapability, VolumeContentSource,
+    CreateSnapshotRequest, CreateVolumeRequest, DeleteSnapshotRequest, GetCapacityRequest,
+    Topology, TopologyRequirement, ValidateVolumeCapabilitiesRequest, VolumeCapability,
+    VolumeContentSource,
 };
 use k8s_openapi::api::core::v1::PersistentVolumeClaim;
 use kube::Api;
@@ -72,14 +73,7 @@ async fn controller_calls() {
         FakeAgent::new(&client, "n1").spawn_auto(),
         FakeAgent::new(&client, "n2").spawn_auto(),
     ];
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
 
     // Capacity from placeableBytes, once the pool pass has published it.
     // Rooms: p1 90 GiB, p2a 45, p2b 36 (free less the 5 percent reserve).
@@ -345,6 +339,60 @@ fn restore(
     req
 }
 
+/// Never a success before the cut: a caller that froze its application
+/// would thaw it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_that_cannot_start_is_never_a_success() {
+    let assets = require_envtest!();
+    support::init_tracing();
+    let env = Env::start(&assets).await;
+    let client = env.client().await;
+    node(&client, "n1", true).await;
+    pool(&client, "p1", "n1", "fast", 100 * GIB).await;
+    let mut cfg = support::config(&env, "ctl");
+    cfg.pending_timeout = Duration::from_secs(4);
+    cfg.ready_timeout = Duration::from_secs(1);
+    let _ctl = support::spawn(env.clients().await, cfg.clone());
+    // No agent reports, so the Volume never gets Ready.
+    let _agent = FakeAgent::new(&client, "n1");
+    support::create_volume(&client, "vol", support::volume_spec(GIB, 1, "fast")).await;
+    let (svc, _) = support::csi_service(&client, cfg).await;
+    let take = async || {
+        svc.create_snapshot(Request::new(CreateSnapshotRequest {
+            source_volume_id: "vol".into(),
+            name: "snap".into(),
+            ..CreateSnapshotRequest::default()
+        }))
+        .await
+        .unwrap_err()
+    };
+    let e = take().await;
+    assert_eq!(e.code(), Code::DeadlineExceeded, "{e}");
+    assert!(
+        e.message().starts_with("snapshot snap is not Ready yet"),
+        "{e}"
+    );
+    let first = support::get_snapshot(&client, "snap").await.unwrap();
+
+    // Given up between two calls: the next one says so, for good.
+    support::snapshot_where(&client, "snap", |s| {
+        support::snap_phase(s) == Some(model::SnapshotPhase::Failed)
+    })
+    .await;
+    let e = take().await;
+    assert_eq!(e.code(), Code::Internal, "{e}");
+    assert!(
+        e.message()
+            .contains("not started within 4 s: volume vol is not Ready"),
+        "{e}"
+    );
+    assert!(support::get_snapshot(&client, "snap").await.is_none());
+    // Still wanted: a new attempt.
+    assert_eq!(take().await.code(), Code::DeadlineExceeded);
+    let again = support::get_snapshot(&client, "snap").await.unwrap();
+    assert_ne!(again.metadata.uid, first.metadata.uid);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn wffc_reschedule_and_restore_topology() {
@@ -364,14 +412,7 @@ async fn wffc_reschedule_and_restore_topology() {
         FakeAgent::new(&client, "n1").spawn_auto(),
         FakeAgent::new(&client, "n2").spawn_auto(),
     ];
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
 
     // The scheduler picked the full node: RESOURCE_EXHAUSTED and no Volume
     // left behind, since csi-provisioner then assumes none exists.
@@ -458,6 +499,14 @@ async fn wffc_reschedule_and_restore_topology() {
         Some("n2")
     );
 
+    // Its copies are on Pools of another tier.
+    let mut req = restore("pvc-r5", "snapshot-w", &[], &[]);
+    req.parameters.insert("tier".into(), "slow".into());
+    let err = svc.create_volume(Request::new(req)).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err}");
+    assert!(err.message().contains("tier slow"), "{err}");
+    assert!(get_volume(&client, "pvc-r5").await.is_none());
+
     // The snapshot does not fit the caller's limit.
     let mut req = restore("pvc-r3", "snapshot-w", &[], &[]);
     req.capacity_range = Some(CapacityRange {
@@ -490,6 +539,28 @@ async fn wffc_reschedule_and_restore_topology() {
     let err = svc.create_volume(Request::new(req)).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
     assert!(err.message().contains("RestoreNodeConflict"), "{err}");
+
+    // A retry of a restore that is done, its snapshot deleted since.
+    svc.delete_snapshot(Request::new(DeleteSnapshotRequest {
+        snapshot_id: "snapshot-w".into(),
+        ..DeleteSnapshotRequest::default()
+    }))
+    .await
+    .unwrap();
+    let again = |name: &str| restore(name, "snapshot-w", &["n1", "n2"], &["n1"]);
+    let v = svc
+        .create_volume(Request::new(again("pvc-r2")))
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    assert_eq!(v.accessible_topology, [topology("n2")]);
+    let err = svc
+        .create_volume(Request::new(again("pvc-r6")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
 }
 
 fn block(mode: Mode) -> VolumeCapability {
@@ -517,14 +588,7 @@ async fn read_write_many() {
         .iter()
         .map(|n| FakeAgent::new(&client, n).spawn_auto())
         .collect();
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
     let rep = [("tier", "fast"), ("replicas", "2")];
     let rwx = || block(Mode::MultiNodeMultiWriter);
 
@@ -670,14 +734,7 @@ async fn publish_lost(
             },
         )
         .await;
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
     let start = Instant::now();
     let err = svc
         .controller_publish_volume(Request::new(ControllerPublishVolumeRequest {
@@ -739,6 +796,7 @@ async fn attachment_failure_is_per_node() {
                 pool: Some("p".into()),
                 node_id: id,
                 port: Some(*model::keys::PORT_RANGE.start()),
+                address: None,
                 role: model::Role::Diskful,
             })
             .collect(),
@@ -748,14 +806,7 @@ async fn attachment_failure_is_per_node() {
     });
     support::create_volume(&client, "pvc-crowded", spec).await;
     support::volume_where(&client, "pvc-crowded", |v| v.status.is_some()).await;
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg.clone());
+    let (svc, _) = support::csi_service(&client, cfg.clone()).await;
     let publish = |node: &str| ControllerPublishVolumeRequest {
         volume_id: "pvc-crowded".into(),
         node_id: node.into(),
@@ -878,14 +929,7 @@ async fn expand_refused_mid_round() {
         support::phase_of(v) == model::VolumePhase::Ready
     })
     .await;
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores.clone(), cfg);
+    let (svc, stores) = support::csi_service(&client, cfg).await;
     let expand = || ControllerExpandVolumeRequest {
         volume_id: "pvc-x".into(),
         capacity_range: Some(CapacityRange {
@@ -904,7 +948,7 @@ async fn expand_refused_mid_round() {
     support::eventually(Duration::from_secs(10), || async {
         stores
             .snapshot("s1")
-            .filter(|s| controller::volume::round_running(s))
+            .filter(|s| controller::snapshot::round_running(s))
     })
     .await;
     let err = svc

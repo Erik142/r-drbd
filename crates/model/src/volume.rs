@@ -30,6 +30,7 @@ use crate::condition::Condition;
 #[serde(rename_all = "camelCase")]
 #[x_kube(validation = Rule::new("!has(oldSelf.assignment) || has(self.assignment)").message("assignment cannot be removed"))]
 #[x_kube(validation = Rule::new("self.accessMode != 'ReadWriteMany' || self.replicas >= 2").message("ReadWriteMany needs replicas >= 2"))]
+#[x_kube(validation = Rule::new("!has(self.pool) || self.replicas == 1").message("a pool pin needs replicas 1"))]
 // has() on both sides: a field-level `self == oldSelf` never runs on an
 // add or a removal.
 #[x_kube(validation = Rule::new("has(self.source) == has(oldSelf.source) && (!has(self.source) || self.source == oldSelf.source)").message("source is immutable"))]
@@ -68,8 +69,8 @@ pub struct VolumeSpec {
     pub attachments: Vec<String>,
     /// Nodes whose replica must be placed elsewhere (a dead or retired
     /// node). The controller makes one move per pass, for the first node
-    /// by name that can act. Every move needs no resolve pending, no split
-    /// brain, no Snapshot in Suspending or Taking, and the
+    /// by name that can act. Every move needs no split brain, unless this
+    /// node is the side that lost, no Snapshot in Suspending or Taking, and the
     /// replica neither attached nor in use, unless the node's Node object is
     /// gone. A diskful move also needs replicas above 1, status.initializedAt
     /// set unless the node is not the initial one, another UpToDate replica
@@ -183,6 +184,13 @@ pub struct AssignedReplica {
     /// DRBD listen port on this node; absent for replicas 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// The Node's InternalIP, its DRBD address. Follows the Node while that
+    /// exists and stays once it is deleted: the peers of a dead node still
+    /// need its connection in their DRBD configuration, where it counts
+    /// for quorum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 45))]
+    pub address: Option<String>,
     pub role: Role,
 }
 
@@ -212,6 +220,15 @@ pub enum VolumePhase {
 }
 
 impl Volume {
+    /// The Pools of `node` recorded in status.oldCopies.
+    pub fn old_copy_pools(&self, node: &str) -> &[String] {
+        self.status
+            .iter()
+            .flat_map(|s| &s.old_copies)
+            .find(|c| c.node == node)
+            .map_or(&[], |c| c.pools.as_slice())
+    }
+
     /// The snapshot this volume restores from while it has not made its
     /// first data (no initializedAt). Until then every diskful replica
     /// restores from its own copy, and the Snapshot must stay.
@@ -227,6 +244,9 @@ impl Volume {
 
 #[derive(KubeSchema, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
+// The agents restore from a snapshot again, or format, by their absence.
+#[x_kube(validation = Rule::new("!has(oldSelf.initializedAt) || (has(self.initializedAt) && self.initializedAt == oldSelf.initializedAt)").message("initializedAt is set once"))]
+#[x_kube(validation = Rule::new("!has(oldSelf.fileSystem) || (has(self.fileSystem) && self.fileSystem == oldSelf.fileSystem)").message("fileSystem is set once"))]
 pub struct VolumeStatus {
     #[serde(default)]
     pub phase: VolumePhase,
@@ -266,8 +286,58 @@ pub struct VolumeStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[x_kube(merge_strategy = ListMerge::Map(vec!["node".into()]))]
     pub attachment_errors: Vec<AttachmentError>,
+    /// Diskful pairs in split brain, from both sides reporting StandAlone
+    /// until both are Connected or one leaves the assignment. The agents
+    /// connect no such pair without spec.resolve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_pairs: Vec<SplitPair>,
+    /// Nodes that keep an LV of this volume from a replica that left them,
+    /// written by their agents. Deleting the volume removes those LVs too,
+    /// and waits for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["node".into()]))]
+    pub old_copies: Vec<OldCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
+}
+
+#[derive(KubeSchema, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OldCopy {
+    #[schemars(length(min = 1, max = 253))]
+    pub node: String,
+    /// Pools of the node with such an LV.
+    pub pools: Vec<String>,
+}
+
+/// Two diskful nodes whose data diverged, names in order.
+#[derive(
+    KubeSchema, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+pub struct SplitPair {
+    #[schemars(length(min = 1, max = 253))]
+    pub a: String,
+    #[schemars(length(min = 1, max = 253))]
+    pub b: String,
+}
+
+impl SplitPair {
+    pub fn new(x: &str, y: &str) -> Self {
+        let (a, b) = if x <= y { (x, y) } else { (y, x) };
+        Self {
+            a: a.to_owned(),
+            b: b.to_owned(),
+        }
+    }
+
+    /// The other side, if `node` is one.
+    pub fn peer_of(&self, node: &str) -> Option<&str> {
+        if self.a == node {
+            Some(&self.b)
+        } else {
+            (self.b == node).then_some(self.a.as_str())
+        }
+    }
 }
 
 /// An attached node without a diskless replica, and why.
@@ -287,6 +357,8 @@ pub enum AttachmentErrorReason {
     NoPort,
     /// Every DRBD node id of the volume is taken.
     TooManyPeers,
+    /// The agent has not removed the replica evicted from the node yet.
+    Departing,
 }
 
 /// What one agent sees of its replica. `observed_generation` is the spec

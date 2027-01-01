@@ -149,7 +149,7 @@
                         ]
                       },
                       "tier": {
-                        "maxLength": 253,
+                        "maxLength": 63,
                         "minLength": 1,
                         "type": "string",
                         "x-kubernetes-validations": [
@@ -315,6 +315,10 @@
                                 "Blank"
                               ],
                               "type": "string"
+                            },
+                            "wasMember": {
+                              "description": "The disk was a PV of this Pool's own VG and has not read Blank since:\nit can still hold the VG while it is Missing or unreadable.",
+                              "type": "boolean"
                             }
                           },
                           "required": [
@@ -480,6 +484,12 @@
                             "items": {
                               "description": "Old and new entries correlate by node through the list map. A\ntiebreaker or diskless entry may become diskful (an evict move); a\ndiskful one never changes.",
                               "properties": {
+                                "address": {
+                                  "description": "The Node's InternalIP, its DRBD address. Follows the Node while that\nexists and stays once it is deleted: the peers of a dead node still\nneed its connection in their DRBD configuration, where it counts\nfor quorum.",
+                                  "maxLength": 45,
+                                  "nullable": true,
+                                  "type": "string"
+                                },
                                 "node": {
                                   "maxLength": 253,
                                   "minLength": 1,
@@ -586,7 +596,7 @@
                       },
                       "evict": {
                         "default": [],
-                        "description": "Nodes whose replica must be placed elsewhere (a dead or retired\nnode). The controller makes one move per pass, for the first node\nby name that can act. Every move needs no resolve pending, no split\nbrain, no Snapshot in Suspending or Taking, and the\nreplica neither attached nor in use, unless the node's Node object is\ngone. A diskful move also needs replicas above 1, status.initializedAt\nset unless the node is not the initial one, another UpToDate replica\nwith quorum from a fresh agent, every other reachable diskful replica\nUpToDate, and no pin to the evicted node. A node listed here never receives a\ndiskless entry either. A node leaves the list once it holds no entry\nand no attachment. The replaced node keeps its LV as an orphan.",
+                        "description": "Nodes whose replica must be placed elsewhere (a dead or retired\nnode). The controller makes one move per pass, for the first node\nby name that can act. Every move needs no split brain, unless this\nnode is the side that lost, no Snapshot in Suspending or Taking, and the\nreplica neither attached nor in use, unless the node's Node object is\ngone. A diskful move also needs replicas above 1, status.initializedAt\nset unless the node is not the initial one, another UpToDate replica\nwith quorum from a fresh agent, every other reachable diskful replica\nUpToDate, and no pin to the evicted node. A node listed here never receives a\ndiskless entry either. A node leaves the list once it holds no entry\nand no attachment. The replaced node keeps its LV as an orphan.",
                         "items": {
                           "maxLength": 253,
                           "type": "string"
@@ -696,6 +706,10 @@
                         "rule": "self.accessMode != 'ReadWriteMany' || self.replicas >= 2"
                       },
                       {
+                        "message": "a pool pin needs replicas 1",
+                        "rule": "!has(self.pool) || self.replicas == 1"
+                      },
+                      {
                         "message": "source is immutable",
                         "rule": "has(self.source) == has(oldSelf.source) && (!has(self.source) || self.source == oldSelf.source)"
                       },
@@ -725,7 +739,8 @@
                             "reason": {
                               "enum": [
                                 "NoPort",
-                                "TooManyPeers"
+                                "TooManyPeers",
+                                "Departing"
                               ],
                               "type": "string"
                             }
@@ -811,6 +826,35 @@
                         "format": "int64",
                         "nullable": true,
                         "type": "integer"
+                      },
+                      "oldCopies": {
+                        "description": "Nodes that keep an LV of this volume from a replica that left them,\nwritten by their agents. Deleting the volume removes those LVs too,\nand waits for it.",
+                        "items": {
+                          "properties": {
+                            "node": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "pools": {
+                              "description": "Pools of the node with such an LV.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "node",
+                            "pools"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array",
+                        "x-kubernetes-list-map-keys": [
+                          "node"
+                        ],
+                        "x-kubernetes-list-type": "map"
                       },
                       "phase": {
                         "default": "Pending",
@@ -990,6 +1034,30 @@
                         ],
                         "x-kubernetes-list-type": "map"
                       },
+                      "splitPairs": {
+                        "description": "Diskful pairs in split brain, from both sides reporting StandAlone\nuntil both are Connected or one leaves the assignment. The agents\nconnect no such pair without spec.resolve.",
+                        "items": {
+                          "description": "Two diskful nodes whose data diverged, names in order.",
+                          "properties": {
+                            "a": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "b": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "a",
+                            "b"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
                       "usableBytes": {
                         "description": "Net size every replica currently provides (after a resize, the old size until all grew).",
                         "format": "uint64",
@@ -998,7 +1066,17 @@
                         "type": "integer"
                       }
                     },
-                    "type": "object"
+                    "type": "object",
+                    "x-kubernetes-validations": [
+                      {
+                        "message": "initializedAt is set once",
+                        "rule": "!has(oldSelf.initializedAt) || (has(self.initializedAt) && self.initializedAt == oldSelf.initializedAt)"
+                      },
+                      {
+                        "message": "fileSystem is set once",
+                        "rule": "!has(oldSelf.fileSystem) || (has(self.fileSystem) && self.fileSystem == oldSelf.fileSystem)"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -1114,7 +1192,7 @@
                               "type": "string"
                             },
                             "digestBytes": {
-                              "description": "The source's DRBD device size, read from the snapshot LV's own\nsuperblock: the range the digest covers.",
+                              "description": "The source's DRBD device size: the range the digest covers. The\nholder checked that only zeroes follow.",
                               "format": "uint64",
                               "minimum": 0.0,
                               "nullable": true,

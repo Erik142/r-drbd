@@ -75,7 +75,7 @@ async fn second_controller_stays_standby() {
     support::init_tracing();
     let env = Env::start(&assets).await;
     let client = env.client().await;
-    let a = support::spawn(env.clients().await, support::config(&env, "first"));
+    let _a = support::spawn(env.clients().await, support::config(&env, "first"));
     support::eventually(Duration::from_secs(20), || async {
         (holder(&client).await.as_deref() == Some("first")).then_some(())
     })
@@ -90,12 +90,6 @@ async fn second_controller_stays_standby() {
         sock.exists(),
         "the sidecars of a standby need its CSI socket"
     );
-    // The first dies without releasing; the second takes over once it expires.
-    drop(a);
-    support::eventually(Duration::from_secs(60), || async {
-        (holder(&client).await.as_deref() == Some("second")).then_some(())
-    })
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

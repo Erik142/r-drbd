@@ -18,7 +18,9 @@ pub struct Input<'a> {
     pub entries: &'a [ReplicaStatus],
     /// status.initializedAt is set.
     pub initialized: bool,
-    pub split_brain: bool,
+    pub split_pairs: &'a BTreeSet<model::SplitPair>,
+    /// Phase Ready: every replica up, UpToDate and connected.
+    pub ready: bool,
     /// A Snapshot of this volume in Suspending or Taking: a node that
     /// joins now would ack Taking with a blank LV.
     pub snapshot_in_progress: &'a dyn Fn() -> Option<String>,
@@ -27,6 +29,8 @@ pub struct Input<'a> {
     /// The core Node object exists; deleting it is the operator's proof
     /// that a node is dead for good.
     pub node_exists: &'a dyn Fn(&str) -> bool,
+    /// The Node is cordoned: on its way out, or in maintenance.
+    pub cordoned: &'a dyn Fn(&str) -> bool,
     /// Every Pool as placement sees it: `live` folds in `fresh`.
     pub views: &'a [placer::PoolView],
     /// Nodes placement may use (Ready, agent fresh), sorted.
@@ -70,12 +74,10 @@ pub enum Step {
         diskful: Option<(String, String)>,
         event: String,
     },
-    /// A volume with two data replicas and no tiebreaker (none had a live
-    /// node when it was placed, or its node was dropped): write `next`,
-    /// which adds one.
-    Restore {
+    /// Write `next`: it adds the missing tiebreaker on `node`.
+    AddTiebreaker {
+        node: String,
         next: Assignment,
-        event: String,
     },
 }
 
@@ -125,11 +127,8 @@ pub fn candidates(
 /// neither initializedAt nor a survivor matters for it, but a fresh node
 /// still serving a workload does.
 fn common_precondition(i: &Input<'_>, node: &str) -> Option<String> {
-    if i.spec.resolve.is_some() {
-        return Some("spec.resolve is pending".into());
-    }
-    if i.split_brain {
-        return Some("split brain".into());
+    if let Some(why) = split_precondition(i, node) {
+        return Some(why);
     }
     if let Some(snap) = (i.snapshot_in_progress)() {
         return Some(format!("snapshot {snap} in progress"));
@@ -151,6 +150,26 @@ fn common_precondition(i: &Input<'_>, node: &str) -> Option<String> {
         return Some(format!("in use on {node}{hint}"));
     }
     None
+}
+
+/// Dropping a side of a split discards its data, which may be the newest:
+/// only once someone chose the other side, by `spec.resolve` or by deleting
+/// the Node of a dead one. With that side dead this is the only way out,
+/// since the split ends only when both sides connect or one leaves.
+fn split_precondition(i: &Input<'_>, node: &str) -> Option<String> {
+    let own = i.split_pairs.first()?;
+    if let Some(p) = i.split_pairs.iter().find(|p| p.peer_of(node).is_none()) {
+        return Some(format!("split brain between {} and {}", p.a, p.b));
+    }
+    match i.spec.resolve.as_ref().map(|r| r.survivor.as_str()) {
+        Some(s) if s == node => Some(format!("{node} is the survivor of spec.resolve")),
+        Some(_) => None,
+        None if !(i.node_exists)(node) => None,
+        None => Some(format!(
+            "split brain between {} and {}; set spec.resolve.survivor first",
+            own.a, own.b
+        )),
+    }
 }
 
 /// What a diskful move needs on top, as the blocking reason.
@@ -195,21 +214,51 @@ fn diskful_precondition(i: &Input<'_>, node: &str) -> Option<String> {
     None
 }
 
+/// Two diskful replicas and no tiebreaker: losing either node freezes IO.
+pub fn lacks_tiebreaker(a: &Assignment) -> bool {
+    let count = |role| a.replicas.iter().filter(|r| r.role == role).count();
+    count(Role::Diskful) == 2 && count(Role::Tiebreaker) == 0
+}
+
+/// The tiebreaker no node was free for at placement or at an evict. Only
+/// on a Ready volume: a new peer never meets a resync or a lost quorum.
+fn missing_tiebreaker(i: &Input<'_>) -> Step {
+    if !i.ready || !i.initialized || i.spec.resolve.is_some() || !i.split_pairs.is_empty() {
+        return Step::Idle;
+    }
+    let live: Vec<String> = i
+        .live_nodes
+        .iter()
+        .filter(|n| !(i.cordoned)(n))
+        .cloned()
+        .collect();
+    let mut next = i.assignment.clone();
+    match add_tiebreaker(
+        &Input {
+            live_nodes: &live,
+            ..*i
+        },
+        &mut next,
+    ) {
+        // Asked last: it scans every Snapshot, and most passes end above.
+        Some(_) if (i.snapshot_in_progress)().is_some() => Step::Idle,
+        Some(node) => Step::AddTiebreaker { node, next },
+        None => Step::Idle,
+    }
+}
+
 /// A tiebreaker for `next` when it has none and two diskful replicas:
 /// a live node with no entry, not being evicted.
 fn add_tiebreaker(i: &Input<'_>, next: &mut Assignment) -> Option<String> {
+    if i.spec.replicas != 2 || !lacks_tiebreaker(next) {
+        return None;
+    }
     let diskful: Vec<String> = next
         .replicas
         .iter()
         .filter(|r| r.role == Role::Diskful)
         .map(|r| r.node.clone())
         .collect();
-    if i.spec.replicas != 2
-        || diskful.len() != 2
-        || next.replicas.iter().any(|r| r.role == Role::Tiebreaker)
-    {
-        return None;
-    }
     let live: Vec<String> = i
         .live_nodes
         .iter()
@@ -228,6 +277,7 @@ fn add_tiebreaker(i: &Input<'_>, next: &mut Assignment) -> Option<String> {
         pool: None,
         node_id,
         port: Some(port),
+        address: None,
         role: Role::Tiebreaker,
     });
     Some(node)
@@ -309,6 +359,7 @@ fn move_diskful(i: &Input<'_>, gone: &AssignedReplica) -> Step {
             pool: Some(chosen.pool.clone()),
             node_id,
             port,
+            address: None,
             role: Role::Diskful,
         });
     }
@@ -348,12 +399,15 @@ fn move_tiebreaker(i: &Input<'_>, gone: &AssignedReplica) -> Step {
 /// the first Blocked, so its Event stays the same pass after pass; else the
 /// first Wait.
 pub fn decide(i: &Input<'_>) -> Step {
+    if i.spec.evict.is_empty() {
+        return missing_tiebreaker(i);
+    }
     let nodes: BTreeSet<&String> = i.spec.evict.iter().collect();
     let mut held = None;
     for node in nodes {
         let step = decide_node(i, node);
         match step {
-            Step::Move { .. } | Step::Clear { .. } => return step,
+            Step::Move { .. } | Step::Clear { .. } | Step::AddTiebreaker { .. } => return step,
             Step::Blocked { .. } if !matches!(held, Some(Step::Blocked { .. })) => {
                 held = Some(step);
             }
@@ -362,26 +416,7 @@ pub fn decide(i: &Input<'_>) -> Step {
             }
         }
     }
-    held.unwrap_or_else(|| restore_tiebreaker(i))
-}
-
-/// Without a tiebreaker, losing either data node suspends IO. Once a live
-/// node exists, a settled volume gets one: not while an eviction, a
-/// resolution or a snapshot changes the assignment, nor with a split brain.
-fn restore_tiebreaker(i: &Input<'_>) -> Step {
-    if i.spec.resolve.is_some() || i.split_brain || !i.initialized {
-        return Step::Idle;
-    }
-    let mut next = i.assignment.clone();
-    match add_tiebreaker(i, &mut next) {
-        // Asked last: it scans every Snapshot, and most passes end above.
-        Some(_) if (i.snapshot_in_progress)().is_some() => Step::Idle,
-        Some(node) => Step::Restore {
-            next,
-            event: format!("tiebreaker of {} added on {node}", i.name),
-        },
-        None => Step::Idle,
-    }
+    held.unwrap_or(Step::Idle)
 }
 
 fn decide_node(i: &Input<'_>, node: &String) -> Step {

@@ -82,10 +82,33 @@ vm_mac() { echo "52:54:00:45:00:0$1"; }
 vm_ip() { echo "$NET.1$1"; }
 
 vm_boot() { # vm_boot N MEMORY_MIB DATA_DISK_GIB
-    local n=$1 mem=$2 data=$3 net
+    local n=$1 mem=$2 data=$3
     sudo podman run --rm -v "$WORKDIR:$WORKDIR" -v "$DISK:$DISK:ro" "$QEMU_IMAGE" \
         qemu-img create -q -f qcow2 -F qcow2 -b "$DISK/disk.qcow2" "$WORKDIR/vm$n.qcow2"
     truncate -s "${data}G" "$WORKDIR/data$n.raw"
+    vm_start "$n" "$mem"
+}
+
+# VOLATILE=1: the data disk has a write cache that a power cut empties, as
+# a real one does; what the guest did not flush is lost. The root disk has
+# none: its writes survive in the runner's page cache.
+_data_disk() { # _data_disk N: the QEMU file of its data disk
+    local n=$1
+    if [ -z "${VOLATILE:-}" ]; then
+        echo "file=$WORKDIR/data$n.raw"
+        return
+    fi
+    sudo rm -f "$WORKDIR/nbd$n.sock" "$WORKDIR/nbd$n.pid"
+    _tool "$WORKDIR/logs/nbd$n.log" env TMPDIR="$WORKDIR" nbdkit -f -P "$WORKDIR/nbd$n.pid" \
+        -U "$WORKDIR/nbd$n.sock" --filter=cache file "$WORKDIR/data$n.raw" cache=writeback
+    _wait_pidfile "$WORKDIR/nbd$n.pid" "$WORKDIR/logs/nbd$n.log"
+    echo "file.driver=nbd,file.server.type=unix,file.server.path=$WORKDIR/nbd$n.sock"
+}
+
+vm_start() { # vm_start N MEMORY_MIB: also again, after vm_power_cut
+    local n=$1 mem=$2 net data
+    data=$(_data_disk "$n")
+    [ ! -e "$WORKDIR/logs/console$n.log" ] || sudo mv "$WORKDIR/logs/console$n.log" "$WORKDIR/logs/console$n-before.log"
     if [ "$VM_NET" = bridge ]; then
         sudo ip tuntap add "rdrbd-tap$n" mode tap 2>/dev/null || true
         sudo ip link set "rdrbd-tap$n" master "$BR" up
@@ -99,7 +122,7 @@ vm_boot() { # vm_boot N MEMORY_MIB DATA_DISK_GIB
     _tool "$WORKDIR/logs/qemu$n.log" qemu-system-x86_64 -machine accel=kvm -cpu host -smp 4 -m "$mem" \
         -drive "file=$WORKDIR/vm$n.qcow2,if=none,id=root,format=qcow2" \
         -device virtio-blk-pci,drive=root,bootindex=0 \
-        -drive "file=$WORKDIR/data$n.raw,if=none,id=data,format=raw" \
+        -drive "$data,if=none,id=data,format=raw" \
         -device "virtio-blk-pci,drive=data,serial=data$n" \
         -netdev "$net" -device "virtio-net-pci,netdev=n0,mac=$(vm_mac "$n")" \
         -device virtio-rng-pci -display none \
@@ -128,6 +151,21 @@ except socket.timeout:
 
 vm_kill() { # vm_kill N
     sudo kill "$(sudo cat "$WORKDIR/qemu$1.pid")" 2>/dev/null || true
+}
+
+vm_power_cut() { # vm_power_cut N...: all at once; vm_start brings them back
+    local n pids=""
+    # The disks first: a QEMU still running could flush them.
+    for n in "$@"; do [ -z "${VOLATILE:-}" ] || pids="$pids $(sudo cat "$WORKDIR/nbd$n.pid")"; done
+    for n in "$@"; do pids="$pids $(sudo cat "$WORKDIR/qemu$n.pid")"; done
+    # shellcheck disable=SC2086
+    sudo kill -9 $pids
+    # shellcheck disable=SC2086
+    retry 30 "power cut on vm $*" _all_dead $pids
+}
+_all_dead() {
+    local pid
+    for pid in "$@"; do ! sudo kill -0 "$pid" || return 1; done
 }
 
 vm() { # vm N CMD...: CMD as root on VM N; ssh would split the args again
@@ -169,11 +207,12 @@ vm_green() { # vm_green N: waits for greenboot, fails on red
 
 koc() { vm 1 oc --kubeconfig "$KCFG" "$@"; }
 
-_settled() { # every pod of the single-node first boot Running
-    local n=$1
-    vm "$n" sh -c "k='oc --kubeconfig $KCFG'; \$k get pods -A --no-headers | grep -q . &&
-        ! \$k get pods -A --no-headers | grep -vE 'Running|Completed' | grep -q ."
+# The first boot would start a single node that _node_config wipes. It
+# waits for the import of the embedded images, which the nodes do need.
+_no_first_start() {
+    vm "$1" sh -c 'systemctl stop greenboot-healthcheck; systemctl stop microshift; true'
 }
+_imported() { [ "$(vm "$1" systemctl show -P ActiveState import-embedded-images)" = active ]; }
 
 _node_config() { # VM N becomes nodeN on its bridge address, state wiped
     local n=$1 ip
@@ -187,10 +226,24 @@ _node_config() { # VM N becomes nodeN on its bridge address, state wiped
 
 _node_ready() { koc get node "node$1" --no-headers | grep -q ' Ready'; }
 
+_join_worker() {
+    local n=$1 join=$WORKDIR/join-kubeconfig$1
+    _node_config "$n"
+    vm "$n" microshift-profile worker
+    vm "$n" systemctl enable microshift
+    vm 1 microshift worker-join-kubeconfig --address "$(vm_ip 1)" --duration 30m > "$join"
+    vm_put "$n" "$join" /root/join-kubeconfig
+    vm "$n" microshift add-node --worker --kubeconfig /root/join-kubeconfig
+    vm "$n" rm -f /root/join-kubeconfig
+    rm -f "$join"
+    retry 900 "node$n Ready" _node_ready "$n"
+}
+
 vm_join() { # vm_join N...: VM 1 the controller, the others workers
     local n hosts=""
+    for n in "$@"; do _no_first_start "$n"; done
     for n in "$@"; do
-        retry 900 "vm$n first boot settled" _settled "$n"
+        retry 900 "vm$n images imported" _imported "$n"
         hosts="$hosts$(vm_ip "$n") node$n\n"
     done
     # The apiserver reaches kubelets by node name.
@@ -198,19 +251,13 @@ vm_join() { # vm_join N...: VM 1 the controller, the others workers
     _node_config 1
     vm 1 systemctl enable --now microshift
     retry 600 "node1 Ready" _node_ready 1
+    local joins=""
     for n in "$@"; do
         [ "$n" = 1 ] && continue
-        _node_config "$n"
-        vm "$n" microshift-profile worker
-        vm "$n" systemctl enable microshift
-        vm 1 microshift worker-join-kubeconfig --address "$(vm_ip 1)" --duration 30m \
-            > "$WORKDIR/join-kubeconfig"
-        vm_put "$n" "$WORKDIR/join-kubeconfig" /root/join-kubeconfig
-        vm "$n" microshift add-node --worker --kubeconfig /root/join-kubeconfig
-        vm "$n" rm -f /root/join-kubeconfig
-        retry 900 "node$n Ready" _node_ready "$n"
+        _join_worker "$n" &
+        joins="$joins $!"
     done
-    rm -f "$WORKDIR/join-kubeconfig"
+    for n in $joins; do wait "$n" || die "a worker did not join"; done
 }
 
 # The admin kubeconfig for node1's bridge address: the localhost one
@@ -224,6 +271,7 @@ vm_logs() { # vm_logs N...: journal, kernel log and storage state of each VM
     for n in "$@"; do
         vm "$n" journalctl -b --no-pager > "$WORKDIR/logs/node$n-journal.log" 2>&1 || true
         vm "$n" journalctl -k -b --no-pager > "$WORKDIR/logs/node$n-kernel.log" 2>&1 || true
+        vm "$n" journalctl -b -1 --no-pager > "$WORKDIR/logs/node$n-journal-before.log" 2>&1 || true
         vm "$n" sh -c 'lsblk; pvs; vgs; lvs -a; cat /proc/drbd; ls -l /var/lib/r-drbd /etc/drbd.d' \
             > "$WORKDIR/logs/node$n-storage.log" 2>&1 || true
         # The screen shows what a VM that never reached ssh is stuck on.

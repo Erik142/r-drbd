@@ -128,13 +128,14 @@ impl Dirty {
     }
 }
 
-/// One pass: the status, the disks it had no time for, and the disks
-/// udevd had not settled.
+/// One pass: the status, the disks it had no time for, the disks udevd had
+/// not settled, and whether LVM's reports failed where they worked before.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pass {
     pub status: NodeDisksStatus,
     pub unchecked: BTreeSet<String>,
     pub unsettled: BTreeSet<String>,
+    pub lvm_failed: bool,
 }
 
 /// The status of `disks`, at most [`MAX_ROWS`] of them, saying what is
@@ -215,14 +216,13 @@ async fn current(client: &Client, node: &str) -> Result<NodeDisks, String> {
     }
 }
 
-/// A merge patch replaces the whole list: rows of unplugged disks go.
+/// A merge patch replaces the whole list: rows of unplugged disks go. It
+/// keeps what it does not name, so an ended message goes as null.
 async fn patch(client: &Client, node: &str, now: &NodeDisksStatus) -> Result<(), String> {
+    let mut status = serde_json::json!({ "status": now });
+    status["status"]["message"] = serde_json::json!(now.message);
     Api::<NodeDisks>::all(client.clone())
-        .patch_status(
-            node,
-            &PatchParams::default(),
-            &Patch::Merge(serde_json::json!({ "status": now })),
-        )
+        .patch_status(node, &PatchParams::default(), &Patch::Merge(status))
         .await
         .map(drop)
         .map_err(|e| format!("patch status: {e}"))
@@ -322,8 +322,9 @@ pub async fn run_loop(
             if *stop.borrow() {
                 return;
             }
-            if !p.unchecked.is_empty() {
+            if !p.unchecked.is_empty() || p.lvm_failed {
                 dirty.again.extend(p.unchecked);
+                dirty.lvm |= p.lvm_failed;
                 scan_at = Some(Instant::now() + RETRY_FIRST);
             }
             if !p.unsettled.is_empty() {

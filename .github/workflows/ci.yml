@@ -18,8 +18,11 @@ on:
       lane:
         description: Lanes to run
         type: choice
-        options: [all, checks, host-suite, two-node, chaos]
+        options: [all, checks, host-suite, two-node, chaos, faults]
         default: all
+      upgrade-from:
+        description: The build the faults lane upgrades from, a tag of the image; empty takes the one deploy/base pins
+        default: ""
 permissions:
   contents: read
 concurrency:
@@ -38,6 +41,7 @@ jobs:
       host-suite: ${{ steps.diff.outputs.host-suite }}
       two-node: ${{ steps.diff.outputs.two-node }}
       chaos: ${{ steps.diff.outputs.chaos }}
+      faults: ${{ steps.diff.outputs.faults }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,13 +71,15 @@ jobs:
           # Chaos takes long: nightly and manual runs only.
           chaos=false
           case $GITHUB_EVENT_NAME in schedule | workflow_dispatch) chaos=$vm ;; esac
+          faults=$vm
           case $LANE in
-            checks) host=false two=false chaos=false ;;
-            host-suite) checks=false two=false chaos=false ;;
-            two-node) checks=false host=false chaos=false ;;
-            chaos) checks=false host=false two=false ;;
+            checks) host=false two=false chaos=false faults=false ;;
+            host-suite) checks=false two=false chaos=false faults=false ;;
+            two-node) checks=false host=false chaos=false faults=false ;;
+            chaos) checks=false host=false two=false faults=false ;;
+            faults) checks=false host=false two=false chaos=false ;;
           esac
-          printf 'checks=%s\nhost-suite=%s\ntwo-node=%s\nchaos=%s\n' "$checks" "$host" "$two" "$chaos" | tee -a "$GITHUB_OUTPUT"
+          printf 'checks=%s\nhost-suite=%s\ntwo-node=%s\nchaos=%s\nfaults=%s\n' "$checks" "$host" "$two" "$chaos" "$faults" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     needs: changes
@@ -115,7 +121,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo nextest archive --workspace --locked --archive-file nextest.tar.zst
@@ -139,7 +145,7 @@ jobs:
     steps:
       # The tests read the tree at the path they were built from.
       - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest@0.9.152
       # envtest runs a real etcd and kube-apiserver for the controller tests;
@@ -177,12 +183,13 @@ jobs:
           CSI_SANITY: ${{ runner.temp }}/tools/csi-sanity
 
   # Apart from build, so the envtest shards need not wait for it. The VM
-  # lanes take the PR image and the host tests as a static binary.
+  # lanes boot meanwhile and find this job by its name: await-image.sh.
   image:
     needs: changes
     if: >-
       needs.changes.outputs.checks == 'true' || needs.changes.outputs.host-suite == 'true'
       || needs.changes.outputs.two-node == 'true' || needs.changes.outputs.chaos == 'true'
+      || needs.changes.outputs.faults == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -248,7 +255,7 @@ jobs:
     needs: changes
     if: >-
       needs.changes.outputs.host-suite == 'true' || needs.changes.outputs.two-node == 'true'
-      || needs.changes.outputs.chaos == 'true'
+      || needs.changes.outputs.chaos == 'true' || needs.changes.outputs.faults == 'true'
     # bootc-image-builder fails its mounts on ubuntu-26.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -298,11 +305,12 @@ jobs:
           if-no-files-found: ignore
 
   host-suite:
-    needs: [changes, image, vm-disk]
+    needs: [changes, vm-disk]
     if: needs.changes.outputs.host-suite == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
       packages: read
     steps:
@@ -317,16 +325,10 @@ jobs:
         with:
           name: vm-disk
           path: ${{ runner.temp }}/vm-disk
-      - uses: actions/download-artifact@v8
-        with:
-          name: r-drbd-image
-          path: ${{ runner.temp }}/in
-      - uses: actions/download-artifact@v8
-        with:
-          name: host-test
-          path: ${{ runner.temp }}/in
       - env:
           WORKDIR: ${{ runner.temp }}/host-suite
+          AWAIT_IMAGE: "1"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
           tools/ci/host-suite.sh "$RUNNER_TEMP/vm-disk"
           "$RUNNER_TEMP/in/r-drbd.tar" "$RUNNER_TEMP/in/host-test"
@@ -339,7 +341,7 @@ jobs:
 
   # A third VM fits a standard runner: replicas 2 get their tiebreaker.
   two-node:
-    needs: [changes, image, vm-disk]
+    needs: [changes, vm-disk]
     if: needs.changes.outputs.two-node == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -347,6 +349,7 @@ jobs:
       NODES: "3"
       WORKER_MEM: "3584"
     permissions:
+      actions: read
       contents: read
       packages: read
     steps:
@@ -361,12 +364,10 @@ jobs:
         with:
           name: vm-disk
           path: ${{ runner.temp }}/vm-disk
-      - uses: actions/download-artifact@v8
-        with:
-          name: r-drbd-image
-          path: ${{ runner.temp }}/in
       - env:
           WORKDIR: ${{ runner.temp }}/two-node
+          AWAIT_IMAGE: "1"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: tools/ci/two-node.sh "$RUNNER_TEMP/vm-disk" "$RUNNER_TEMP/in/r-drbd.tar"
       - if: failure()
         uses: actions/upload-artifact@v7
@@ -414,9 +415,53 @@ jobs:
           path: ${{ runner.temp }}/chaos/logs
           if-no-files-found: ignore
 
+  # Parts side by side: each fits the time of the two-node lane.
+  faults:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [upgrade, lost-node]
+    needs: [changes, vm-disk]
+    if: needs.changes.outputs.faults == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      WORKER_MEM: "3584"
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+      # The manifests of the build to upgrade from are in the history.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - if: needs.vm-disk.outputs.source == 'ghcr'
+        env:
+          TAG: ${{ needs.vm-disk.outputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: tools/ci/disk-oci.sh pull "$TAG" "$RUNNER_TEMP/vm-disk"
+      - if: needs.vm-disk.outputs.source == 'artifact'
+        uses: actions/download-artifact@v8
+        with:
+          name: vm-disk
+          path: ${{ runner.temp }}/vm-disk
+      - env:
+          WORKDIR: ${{ runner.temp }}/faults
+          AWAIT_IMAGE: "1"
+          UPGRADE_FROM: ${{ inputs.upgrade-from }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: tools/ci/faults.sh "${{ matrix.part }}" "$RUNNER_TEMP/vm-disk" "$RUNNER_TEMP/in/r-drbd.tar"
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: faults-logs-${{ matrix.part }}
+          path: ${{ runner.temp }}/faults/logs
+          if-no-files-found: ignore
+
   ci-ok:
     if: always()
-    needs: [changes, lint, advisories, build, envtest, image, vm-disk, host-suite, two-node, chaos]
+    needs: [changes, lint, advisories, build, envtest, image, vm-disk, host-suite, two-node, chaos, faults]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -455,12 +500,27 @@ jobs:
           # Registry references are lowercase only; an owner need not be.
           REPO=${REPO,,}
           skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
-          tags="sha-${GITHUB_SHA::7}"
-          case $GITHUB_REF in
-            refs/heads/main) tags="$tags latest" ;;
-            refs/tags/*) tags="$tags $GITHUB_REF_NAME" ;;
-          esac
+          sha="docker://$REPO:sha-${GITHUB_SHA::7}"
+          # Nodes hold the first build of a sha tag for good, and a rebuild
+          # has another digest: a rerun or a release never replaces it.
           # --all: the index as built, attestation included, digest unchanged.
-          for tag in $tags; do
-            skopeo copy --all "oci-archive:$RUNNER_TEMP/in/r-drbd.tar" "docker://$REPO:$tag"
-          done
+          if found=$(skopeo inspect --raw "$sha" 2>&1); then
+            echo "$sha is published already"
+          elif grep -q "manifest unknown" <<< "$found"; then
+            skopeo copy --all "oci-archive:$RUNNER_TEMP/in/r-drbd.tar" "$sha"
+          else
+            echo "$found"
+            exit 1
+          fi
+          case $GITHUB_REF in
+            refs/tags/*) skopeo copy --all "$sha" "docker://$REPO:$GITHUB_REF_NAME" ;;
+            refs/heads/main)
+              # The run of an older merge can end last.
+              head=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
+              if [ "$head" = "$GITHUB_SHA" ]; then
+                skopeo copy --all "$sha" "docker://$REPO:latest"
+              else
+                echo "main is at $head: latest is left to its run"
+              fi
+              ;;
+          esac

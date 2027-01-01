@@ -1,12 +1,13 @@
 //! Thin LVM on this node: pool probe and capacity, volume and snapshot LVs.
 //! Every command goes through [`Exec`] with argv from the lvm crate.
 
+use model::METADATA_FULL_PERCENT;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use lvm::cmd;
-use lvm::report::{self, Lv, Percent, PoolLv, Pv, Tagged, Vg, VgFull};
+use lvm::report::{self, Lv, Percent, Pv, Tagged, Vg, VgFull};
 
 pub mod plan;
 
@@ -124,12 +125,6 @@ impl Lvm {
         report::parse_pvs(&out).map_err(|e| CmdError::new("pvs", e.to_string()))
     }
 
-    /// LVs of `vg` with thin pool sizes.
-    pub async fn thin_pools(&self, vg: &str) -> Result<Vec<PoolLv>, CmdError> {
-        let out = self.report(&cmd::thin_pools(vg)).await?;
-        report::parse_thin_pools(&out).map_err(|e| CmdError::new("lvs", e.to_string()))
-    }
-
     pub async fn vgcreate(&self, vg: &str, tag: &str, devices: &[String]) -> Result<(), CmdError> {
         self.change(&cmd::vgcreate(vg, tag, devices)).await
     }
@@ -183,12 +178,6 @@ impl Lvm {
 
     pub async fn pvremove(&self, devices: &[String]) -> Result<(), CmdError> {
         self.change(&cmd::pvremove(devices)).await
-    }
-
-    /// Thin pool probe and capacity.
-    pub async fn probe_pool(&self, vg: &str, thin: &str) -> Result<PoolCapacity, String> {
-        let lvs = self.lvs(vg).await.map_err(|e| e.to_string())?;
-        pool_capacity(&lvs, thin)
     }
 
     /// A new LV's name, checked before lvcreate sees it.
@@ -250,6 +239,10 @@ impl Lvm {
 
     pub async fn activate_snapshot(&self, vg: &str, lv: &str) -> Result<(), CmdError> {
         self.change(&cmd::activate_snapshot(vg, lv)).await
+    }
+
+    pub async fn set_writable(&self, vg: &str, lv: &str, writable: bool) -> Result<(), CmdError> {
+        self.change(&cmd::set_writable(vg, lv, writable)).await
     }
 
     pub async fn deactivate(&self, vg: &str, lv: &str) -> Result<(), CmdError> {
@@ -316,14 +309,13 @@ pub struct HostLvm {
     pub warning: Option<String>,
 }
 
-/// One host setting; `None` when this LVM does not know it.
-async fn host_setting(exec: &dyn Exec, key: &str) -> Option<String> {
-    let out = run_any(exec, &cmd::host_setting(key), LVM_REPORT_TIMEOUT)
-        .await
-        .ok()?;
-    (out.exit_code == Some(0))
+/// One host setting; `None` when lvmconfig does not give it, `Err` only
+/// when the command itself did not run.
+async fn host_setting(exec: &dyn Exec, key: &str) -> Result<Option<String>, CmdError> {
+    let out = run_any(exec, &cmd::host_setting(key), LVM_REPORT_TIMEOUT).await?;
+    Ok((out.exit_code == Some(0))
         .then(|| cmd::parse_host_setting(&out.stdout))
-        .flatten()
+        .flatten())
 }
 
 /// LVM version and the host's own scanning rules.
@@ -344,7 +336,10 @@ pub async fn probe_host(exec: &dyn Exec) -> HostLvm {
         )),
         _ => None,
     };
-    let devices_file = host_setting(exec, "devices/use_devicesfile").await;
+    let devices_file = host_setting(exec, "devices/use_devicesfile")
+        .await
+        .ok()
+        .flatten();
     // Missing, LVM scans as if the setting were off.
     let file_present = match devices_file.as_deref() {
         Some("1") => devices_file_absent(exec)
@@ -352,8 +347,11 @@ pub async fn probe_host(exec: &dyn Exec) -> HostLvm {
             .is_ok_and(|missing| missing.is_none()),
         _ => false,
     };
-    let scan_lvs = host_setting(exec, "devices/scan_lvs").await;
-    let global_filter = host_setting(exec, "devices/global_filter").await;
+    let scan_lvs = host_setting(exec, "devices/scan_lvs").await.ok().flatten();
+    let global_filter = host_setting(exec, "devices/global_filter")
+        .await
+        .ok()
+        .flatten();
     HostLvm {
         version,
         unsupported,
@@ -374,18 +372,17 @@ const DEVICES_DIR: &str = "/etc/lvm/devices";
 /// that lists only their new PVs, and every other VG of the host drops
 /// out of LVM's view, the root VG included.
 pub async fn devices_file_missing(exec: &dyn Exec) -> Result<Option<String>, CmdError> {
-    let setting = |key: &'static str| async move {
-        let out = run_any(exec, &cmd::host_setting(key), LVM_REPORT_TIMEOUT).await?;
-        Ok::<_, CmdError>(
-            (out.exit_code == Some(0))
-                .then(|| cmd::parse_host_setting(&out.stdout))
-                .flatten(),
-        )
-    };
-    match setting("devices/use_devicesfile").await?.as_deref() {
+    match host_setting(exec, "devices/use_devicesfile")
+        .await?
+        .as_deref()
+    {
         Some("1") => {}
         Some(_) => return Ok(None),
         None => {
+            let out = run_any(exec, &cmd::version(), LVM_REPORT_TIMEOUT).await?;
+            if cmd::parse_version(&out.stdout).is_some_and(|v| v < cmd::DEVICES_FILE_VERSION) {
+                return Ok(None);
+            }
             return Err(CmdError::new(
                 "lvmconfig",
                 "devices/use_devicesfile unreadable",
@@ -398,15 +395,7 @@ pub async fn devices_file_missing(exec: &dyn Exec) -> Result<Option<String>, Cmd
 /// With `use_devicesfile = 1` known: the devices file's path when it does
 /// not exist.
 pub async fn devices_file_absent(exec: &dyn Exec) -> Result<Option<String>, CmdError> {
-    let setting = |key: &'static str| async move {
-        let out = run_any(exec, &cmd::host_setting(key), LVM_REPORT_TIMEOUT).await?;
-        Ok::<_, CmdError>(
-            (out.exit_code == Some(0))
-                .then(|| cmd::parse_host_setting(&out.stdout))
-                .flatten(),
-        )
-    };
-    let name = setting("devices/devicesfile")
+    let name = host_setting(exec, "devices/devicesfile")
         .await?
         .map(|n| n.trim_matches('"').to_owned())
         .filter(|n| !n.is_empty())
@@ -465,9 +454,10 @@ pub fn host_scan_warning(
     }
 }
 
-/// Set by lvcreate on every DRBD backing LV: made by r-drbd and never held
-/// data, so its DRBD metadata may be (re)created. The ownership tag that
-/// replaces it lives in `drbd::md_tag`.
+/// Made by r-drbd, and nothing in it counts, so its DRBD metadata may be
+/// (re)created: a backing LV from its lvcreate on, and the copy of a node
+/// that lost its replica. The ownership tag that replaces it lives in
+/// `drbd::md_tag`.
 pub const NEW_TAG: &str = "r-drbd.new";
 
 pub const FROM_TAG_PREFIX: &str = "r-drbd.from.";
@@ -482,8 +472,10 @@ pub fn from_tag(volume_uid: &str, snapshot_uid: &str) -> String {
     format!("{FROM_TAG_PREFIX}{volume_uid}.{snapshot_uid}")
 }
 
-pub fn is_from_tag(tag: &str) -> bool {
-    tag.starts_with(FROM_TAG_PREFIX)
+/// A tag that says what a restored LV holds: void once the LV is made new
+/// or left behind.
+pub fn is_copy_tag(tag: &str) -> bool {
+    tag.starts_with(FROM_TAG_PREFIX) || tag.starts_with(CLEAN_TAG_PREFIX)
 }
 
 pub const SNAP_TAG_PREFIX: &str = "r-drbd.snap.";
@@ -520,6 +512,23 @@ pub fn is_snap_tag(tag: &str) -> bool {
     tag.starts_with(SNAP_TAG_PREFIX)
 }
 
+/// On a snapshot LV: its cleaning started, and its data ends at this byte.
+/// The superblock that said so may be gone.
+pub const CLEANING_TAG_PREFIX: &str = "r-drbd.cleaning.";
+/// Everything from this byte to the LV's end is zero: on a snapshot LV once
+/// cleaned, and on a restored LV as it was cut from a clean one.
+pub const CLEAN_TAG_PREFIX: &str = "r-drbd.clean.";
+
+pub fn bytes_tag(prefix: &str, bytes: u64) -> String {
+    format!("{prefix}{bytes}")
+}
+
+/// The value of the [`bytes_tag`] of that prefix.
+pub fn tagged_bytes(tags: &[String], prefix: &str) -> Option<u64> {
+    tags.iter()
+        .find_map(|t| t.strip_prefix(prefix)?.parse().ok())
+}
+
 /// Pool capacity from one lvs read of the VG.
 pub fn pool_capacity(lvs: &[Lv], thin: &str) -> Result<PoolCapacity, String> {
     let pool = lvs
@@ -542,10 +551,6 @@ pub fn pool_capacity(lvs: &[Lv], thin: &str) -> Result<PoolCapacity, String> {
     })
 }
 
-/// Thin pool metadata use past which the Pool takes no new volumes: a pool
-/// whose metadata fills up stops every LV in it.
-pub const METADATA_FULL_PERCENT: u64 = 80;
-
 /// Why a thin pool that reports its capacity should still take no new
 /// volumes: LVM flags its health, or its metadata is nearly full.
 pub fn pool_health(lvs: &[Lv], thin: &str) -> Option<String> {
@@ -554,7 +559,7 @@ pub fn pool_health(lvs: &[Lv], thin: &str) -> Option<String> {
         return Some(format!("thin pool {thin} health: {}", pool.health));
     }
     pool.metadata_used
-        .filter(|m| m.above(METADATA_FULL_PERCENT))
+        .filter(|m| m.above(METADATA_FULL_PERCENT.into()))
         .map(|m| {
             format!("thin pool {thin} metadata {m} percent used, over {METADATA_FULL_PERCENT}")
         })
@@ -711,11 +716,19 @@ mod tests {
         assert_eq!(desired_bytes(1000, 0), 1000);
     }
 
+    async fn probe(x: &Arc<ScriptedExec>) -> Result<PoolCapacity, String> {
+        let lvs = Lvm::new(x.clone())
+            .lvs(VG)
+            .await
+            .map_err(|e| e.to_string())?;
+        pool_capacity(&lvs, THIN)
+    }
+
     #[tokio::test]
     async fn capacity_from_report() {
         let x = Arc::new(ScriptedExec::new());
         expect_lvs(&x, &[]);
-        let cap = Lvm::new(x.clone()).probe_pool(VG, THIN).await.unwrap();
+        let cap = probe(&x).await.unwrap();
         assert_eq!(
             cap,
             PoolCapacity {
@@ -736,7 +749,7 @@ mod tests {
             lvm::cmd::lvs(VG),
             report_fail("Volume group \"vg1\" not found"),
         );
-        let e = Lvm::new(x.clone()).probe_pool(VG, THIN).await.unwrap_err();
+        let e = probe(&x).await.unwrap_err();
         assert_eq!(e, "lvs: exit 5: Volume group \"vg1\" not found");
         x.assert_done();
     }
@@ -748,14 +761,14 @@ mod tests {
             lvm::cmd::lvs(VG),
             ok(&json("lv", &[lv_in(THIN, 4096, "", St::Active)])),
         );
-        let e = Lvm::new(x.clone()).probe_pool(VG, THIN).await.unwrap_err();
+        let e = probe(&x).await.unwrap_err();
         assert_eq!(e, "LV thin is not a thin pool");
         let x = Arc::new(ScriptedExec::new());
         x.expect(
             lvm::cmd::lvs(VG),
             ok(&json("lv", &[lv_row("other", 4096, St::Active)])),
         );
-        let e = Lvm::new(x.clone()).probe_pool(VG, THIN).await.unwrap_err();
+        let e = probe(&x).await.unwrap_err();
         assert_eq!(e, "thin pool not found");
     }
 
@@ -907,6 +920,23 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_lvm_without_devices_files_may_not_know_the_setting() {
+        for (version, known) in [("2.03.11(2)", false), ("2.03.12(2)", true), ("?", true)] {
+            let x = Arc::new(ScriptedExec::new());
+            x.expect(
+                lvm::cmd::host_setting("devices/use_devicesfile"),
+                fail("  Configuration node devices/use_devicesfile not found\n"),
+            )
+            .expect(
+                lvm::cmd::version(),
+                ok(&format!("  LVM version:     {version}\n")),
+            );
+            let got = devices_file_missing(x.as_ref()).await;
+            assert_eq!(got.is_err(), known, "{version}: {got:?}");
+        }
     }
 
     #[tokio::test]

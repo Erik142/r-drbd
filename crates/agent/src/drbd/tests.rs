@@ -25,8 +25,8 @@ fn command_lines() {
     assert_eq!(j(argv::del_peer("r", 2)), "drbdsetup del-peer r 2");
     assert_eq!(j(argv::forget_peer("r", 2)), "drbdsetup forget-peer r 2");
     assert_eq!(
-        j(argv::connect_discard("r")),
-        "drbdadm connect --discard-my-data r"
+        j(argv::connect_discard("r", "n2")),
+        "drbdadm connect --discard-my-data r:n2"
     );
     assert_eq!(j(argv::connect_peer("r", "n2")), "drbdadm connect r:n2");
     assert_eq!(j(argv::status_json("r")), "drbdsetup status --json r");
@@ -36,7 +36,10 @@ fn command_lines() {
     );
     assert_eq!(j(argv::status("r")), "drbdsetup status r");
     assert_eq!(j(argv::down("r")), "drbdsetup down r");
-    assert_eq!(j(argv::disconnect("r")), "drbdadm disconnect r");
+    assert_eq!(
+        j(argv::disconnect_peer("r", "n2")),
+        "drbdadm disconnect r:n2"
+    );
     assert_eq!(
         j(argv::suspend_io(1000)),
         "drbdsetup suspend-io 1000 --bdev-freeze=no"
@@ -85,15 +88,21 @@ al-stripe-size-4k 8;
 "#;
 
 #[test]
-fn la_size_from_dump_md() {
-    // The data area ends where the bitmap starts.
-    assert_eq!(la_size(DUMP_MD), Ok(272_539_648));
+fn superblock_fields_from_dump_md() {
+    // The data area ends where the bitmap starts, and the metadata reaches
+    // the end of the LV (md_offset plus 4 KiB).
+    let md = parse_md(DUMP_MD).unwrap();
+    assert_eq!(md.la_bytes, 272_539_648);
+    assert_eq!(md.la_bytes + md.md_bytes, 272_625_664 + 4096);
     let never = DUMP_MD.replace("la-size-sect 532304;", "la-size-sect 0;");
-    assert!(la_size(&never).unwrap_err().contains("never attached"));
-    let cut = DUMP_MD.replace("la-size-sect 532304;\n", "");
-    assert!(la_size(&cut).is_err());
-    assert!(la_size("la-size-sect x;").is_err());
-    assert!(la_size("la-size-sect 36028797018963968;").is_err());
+    assert!(parse_md(&never).unwrap_err().contains("never attached"));
+    for cut in ["la-size-sect 532304;\n", "# md_size_sect 176\n"] {
+        assert!(parse_md(&DUMP_MD.replace(cut, "")).is_err(), "{cut}");
+    }
+    let other = DUMP_MD.replace("la-size-sect 532304;", "la-size-sect-x 532304;");
+    assert!(parse_md(&other).is_err());
+    assert!(parse_md("la-size-sect x;\n# md_size_sect 8").is_err());
+    assert!(parse_md("la-size-sect 36028797018963968;\n# md_size_sect 8").is_err());
     assert_eq!(
         argv::dump_md("/dev/vg/pvc-1+snap-1").join(" "),
         "drbdmeta --force 100000 v09 /dev/vg/pvc-1+snap-1 internal dump-md"
@@ -268,6 +277,10 @@ fn replica(node: &str, id: u8, role: Role) -> AssignedReplica {
         pool: (role == Role::Diskful).then(|| "p".to_owned()),
         node_id: id,
         port: Some(11000 + u16::from(id)),
+        address: Some(match node {
+            "node-d" => "fd00::4".into(),
+            _ => format!("10.0.0.1{}", id + 1),
+        }),
         role,
     }
 }
@@ -286,18 +299,6 @@ fn assignment() -> Assignment {
     }
 }
 
-fn addresses() -> BTreeMap<String, IpAddr> {
-    [
-        ("node-a", "10.0.0.11"),
-        ("node-b", "10.0.0.12"),
-        ("node-c", "10.0.0.13"),
-        ("node-d", "fd00::4"),
-    ]
-    .into_iter()
-    .map(|(n, ip)| (n.to_owned(), ip.parse().unwrap()))
-    .collect()
-}
-
 const ALL: Features = Features {
     tiebreaker: true,
     discard_granularity: true,
@@ -306,14 +307,13 @@ const ALL: Features = Features {
 
 #[test]
 fn resource_as_each_node_sees_it() {
-    let (a, addr) = (assignment(), addresses());
+    let a = assignment();
     let tb = FileInputs {
         node: "node-c",
         host_name: "node-c",
         volume: "pvc-1",
         assignment: &a,
         backing: None,
-        addresses: &addr,
         chunk_bytes: Some(65536),
         access_mode: model::AccessMode::ReadWriteOnce,
     };
@@ -357,25 +357,35 @@ fn resource_as_each_node_sees_it() {
         resource(&no_lv).unwrap_err(),
         "diskful replica without a backing LV"
     );
-    let mut missing = addr.clone();
-    missing.remove("node-b");
-    let gap = FileInputs {
-        addresses: &missing,
-        ..diskful
-    };
-    assert_eq!(resource(&gap).unwrap_err(), "node node-b has no InternalIP");
+    for (address, want) in [
+        (
+            None,
+            "assignment has no address for node node-b: no InternalIP?",
+        ),
+        (
+            Some("node-b"),
+            "address \"node-b\" of node node-b: invalid IP address syntax",
+        ),
+    ] {
+        let mut a = assignment();
+        a.replicas[1].address = address.map(str::to_owned);
+        let gap = FileInputs {
+            assignment: &a,
+            ..diskful.clone()
+        };
+        assert_eq!(resource(&gap).unwrap_err(), want);
+    }
 }
 
 #[test]
 fn local_on_section_uses_the_host_name() {
-    let (a, addr) = (assignment(), addresses());
+    let a = assignment();
     let i = FileInputs {
         node: "node-a",
         host_name: "host-a.example",
         volume: "pvc-1",
         assignment: &a,
         backing: Some("/dev/vg/pvc-1"),
-        addresses: &addr,
         chunk_bytes: None,
         access_mode: model::AccessMode::ReadWriteOnce,
     };
@@ -402,14 +412,13 @@ fn files_candidate_install_remove() {
     let dir = std::env::temp_dir().join(format!("agent-resfiles-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let f = ResFiles::new(&dir);
-    let (a, addr) = (assignment(), addresses());
+    let a = assignment();
     let inputs = FileInputs {
         node: "node-c",
         host_name: "node-c",
         volume: "pvc-1",
         assignment: &a,
         backing: None,
-        addresses: &addr,
         chunk_bytes: None,
         access_mode: model::AccessMode::ReadWriteOnce,
     };

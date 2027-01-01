@@ -6,10 +6,9 @@
 //! for a snapshot LV, when its Snapshot is Deleting. A replicated volume
 //! that drops this node from its assignment without a deletionTimestamp only
 //! takes DRBD down: an assignment entry can vanish by an edit or a bug, so
-//! the LV and its metadata stay as an orphan.
+//! the LV stays, named in status.oldCopies until the Volume is deleted.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -18,12 +17,13 @@ use kube::{Api, Client, ResourceExt};
 use lvm::report::{Lv, Tagged, Vg};
 use model::condition::{self, Condition};
 use model::{
-    AssignedReplica, DeviceState, DeviceStatus, Pool, ReplicaStatus, Role, Snapshot, SnapshotAck,
-    SnapshotPhase, Volume,
+    AssignedReplica, DeviceState, DeviceStatus, OldCopy, Pool, ReplicaStatus, Role, Snapshot,
+    SnapshotAck, SnapshotPhase, Volume,
 };
 use serde_json::json;
 
 use crate::Exec;
+use crate::clean::{self, Cleaning, Cleanings};
 use crate::devices::{HostDisks, SysDisks};
 use crate::digest::{self, Digests};
 use crate::drbd::Facts;
@@ -34,11 +34,12 @@ mod devices;
 mod live;
 mod replicated;
 pub use live::{KubeLiveVolumes, LiveVolumes, NoLiveVolumes};
-pub use replicated::DrbdEnv;
+pub use replicated::{DrbdEnv, RoundToFail};
 
 const DISK_UP_TO_DATE: &str = "UpToDate";
 const REASON_READY: &str = "ThinPoolReady";
 pub(crate) const REASON_UNAVAILABLE: &str = "ThinPoolUnavailable";
+const REASON_SHARED: &str = "ThinPoolShared";
 const REASON_ZEROING_DISABLED: &str = "ZeroingDisabled";
 const REASON_INVALID_NAME: &str = "InvalidName";
 const REASON_LVM_UNSUPPORTED: &str = "LvmUnsupported";
@@ -80,6 +81,12 @@ pub enum StatusWrite {
     VolumeGone {
         name: String,
     },
+    /// The LVs of the Volume here that are not its replica; without Pools,
+    /// an empty list drops the entry.
+    OldCopies {
+        name: String,
+        copy: OldCopy,
+    },
     Snapshot {
         name: String,
         ack: SnapshotAck,
@@ -104,6 +111,7 @@ impl StatusWrite {
             Self::Pool { name, .. }
             | Self::Volume { name, .. }
             | Self::VolumeGone { name }
+            | Self::OldCopies { name, .. }
             | Self::Snapshot { name, .. }
             | Self::SnapshotGone { name }
             | Self::Event { name, .. } => name,
@@ -164,6 +172,12 @@ impl StatusWrite {
                 "kind": "Volume",
                 "metadata": { "name": name },
                 "status": { "replicas": [] },
+            }),
+            Self::OldCopies { name, copy } => json!({
+                "apiVersion": api_version,
+                "kind": "Volume",
+                "metadata": { "name": name },
+                "status": { "oldCopies": Some(copy).filter(|c| !c.pools.is_empty()).as_slice() },
             }),
             Self::Snapshot { name, ack } => json!({
                 "apiVersion": api_version,
@@ -226,15 +240,35 @@ impl StatusWrite {
     }
 
     pub async fn apply(&self, client: &Client, node: &str) -> Result<(), kube::Error> {
-        let params = PatchParams::apply(&model::keys::agent_field_manager(node)).force();
-        let patch = Patch::Apply(self.body());
+        self.apply_at(client, node, None).await
+    }
+
+    /// Refused with a conflict unless the object is still at `version`.
+    pub async fn apply_at(
+        &self,
+        client: &Client,
+        node: &str,
+        version: Option<&str>,
+    ) -> Result<(), kube::Error> {
+        let manager = match self {
+            Self::OldCopies { .. } => model::keys::old_copy_field_manager(node),
+            _ => model::keys::agent_field_manager(node),
+        };
+        let params = PatchParams::apply(&manager).force();
+        let mut body = self.body();
+        if let Some(v) = version {
+            body["metadata"]["resourceVersion"] = json!(v);
+        }
+        let patch = Patch::Apply(body);
         match self {
             Self::Pool { name, .. } => {
                 Api::<Pool>::all(client.clone())
                     .patch_status(name, &params, &patch)
                     .await?;
             }
-            Self::Volume { name, .. } | Self::VolumeGone { name } => {
+            Self::Volume { name, .. }
+            | Self::VolumeGone { name }
+            | Self::OldCopies { name, .. } => {
                 Api::<Volume>::all(client.clone())
                     .patch_status(name, &params, &patch)
                     .await?;
@@ -309,9 +343,17 @@ impl Reads {
         find_in_pool(&rows, name, thin).map(Option::<&Lv>::cloned)
     }
 
-    /// Tags of one LV (empty when it has none).
+    /// Tags of an LV known to exist (empty when it has none). A report
+    /// without it proves nothing: read as no tags, good metadata would be
+    /// written over.
     async fn tags(&mut self, lvm: &Lvm, vg: &str, lv: &str) -> Result<Vec<String>, String> {
-        Ok(self.tagged(lvm, vg, lv).await?.tags)
+        let tagged = self.tagged(lvm, vg, lv).await?;
+        match &self.tags[vg] {
+            Ok(m) if !m.contains_key(lv) => {
+                Err(format!("LV {vg}/{lv} missing from the tag report"))
+            }
+            _ => Ok(tagged.tags),
+        }
     }
 
     /// Tags and creation time of one LV (default when it is not there).
@@ -388,10 +430,9 @@ pub struct Reconciler {
     lvm: Lvm,
     orphans_logged: HashSet<String>,
     drbd: DrbdEnv,
-    /// DRBD address of every node, from its InternalIP.
-    addresses: BTreeMap<String, IpAddr>,
-    /// (volume, survivor, generation) of the split-brain resolutions done.
-    resolved: HashSet<(String, String, i64)>,
+    /// Per volume, the split peers whose connection this agent run knows to
+    /// carry no discard flag: DRBD does not show it.
+    unflagged: HashMap<String, HashSet<String>>,
     /// Last pass facts of each replicated volume, for event refreshes.
     facts: HashMap<String, Facts>,
     /// Volumes whose first data this node makes current, with when it
@@ -445,6 +486,7 @@ pub struct Reconciler {
     /// Per volume, the IO suspend this agent keeps. Memory only: a restart
     /// forgets it, which only forbids takes until the next round.
     freezes: HashMap<String, Freeze>,
+    cleanings: Cleanings,
     digests: Digests,
     /// The snapshot LVs this pass found still to hash.
     digest_jobs: Vec<digest::Job>,
@@ -469,6 +511,46 @@ pub trait Publish: std::fmt::Debug + Send + Sync {
     async fn publish(&self, writes: Vec<StatusWrite>) -> Vec<StatusWrite>;
 }
 
+/// A thin pool's capacity, with why it should take no new volumes if it is
+/// unhealthy; else the reason it cannot serve.
+type Probed = Result<(PoolCapacity, Option<String>), (&'static str, String)>;
+
+/// Status, reason and message of Available. With a capacity reported, False
+/// stops only new volumes: the existing ones go on.
+fn availability(
+    pool: &Pool,
+    probed: &Probed,
+    first: Option<String>,
+    note: Option<String>,
+) -> (&'static str, &'static str, String) {
+    match (probed, first) {
+        (Err((reason, e)), _) => (condition::FALSE, reason, e.clone()),
+        (Ok((_, Some(sick))), _) => (condition::FALSE, REASON_UNAVAILABLE, sick.clone()),
+        (Ok((_, None)), Some(first)) => (
+            condition::FALSE,
+            REASON_SHARED,
+            format!(
+                "Pool {first} already hands out thin pool {}/{}: both would promise the same space",
+                pool.spec.vg, pool.spec.thin_pool
+            ),
+        ),
+        (Ok((_, None)), None) => (condition::TRUE, REASON_READY, note.unwrap_or_default()),
+    }
+}
+
+/// The oldest Pool on `pool`'s thin pool, when that is another one. Each
+/// would count only its own volumes against the whole of it.
+fn shares_with(pool: &Pool, pools: &[&Pool]) -> Option<String> {
+    let key = |p: &Pool| (p.metadata.creation_timestamp.clone(), p.name_any());
+    pools
+        .iter()
+        .filter(|p| p.spec.vg == pool.spec.vg && p.spec.thin_pool == pool.spec.thin_pool)
+        .map(|p| key(p))
+        .min()
+        .filter(|first| *first != key(pool))
+        .map(|(_, name)| name)
+}
+
 impl Reconciler {
     /// Without [`Self::with_drbd`] replicated volumes report that DRBD is missing.
     pub fn new(node: impl Into<String>, exec: Arc<dyn Exec>) -> Self {
@@ -481,8 +563,7 @@ impl Reconciler {
                 model::keys::RES_DIR,
                 Arc::new(Mutex::new(Tracker::default())),
             ),
-            addresses: BTreeMap::new(),
-            resolved: HashSet::new(),
+            unflagged: HashMap::new(),
             facts: HashMap::new(),
             init_started: HashMap::new(),
             pass_wanted: false,
@@ -505,6 +586,7 @@ impl Reconciler {
             live: Arc::new(NoLiveVolumes),
             publish: None,
             freezes: HashMap::new(),
+            cleanings: Cleanings::default(),
             digests: Digests::default(),
             digest_jobs: Vec::new(),
             events: Vec::new(),
@@ -513,6 +595,13 @@ impl Reconciler {
             pool_uids: Vec::new(),
             snapshot_warnings: HashMap::new(),
         }
+    }
+
+    /// Without it this node cleans no snapshot LV, so it hashes none.
+    #[must_use]
+    pub fn with_cleanings(mut self, cleanings: Cleanings) -> Self {
+        self.cleanings = cleanings;
+        self
     }
 
     /// Without it this node hashes no snapshot LV.
@@ -594,10 +683,6 @@ impl Reconciler {
         self.peer_leases = Some(leases);
     }
 
-    pub fn set_addresses(&mut self, addresses: BTreeMap<String, IpAddr>) {
-        self.addresses = addresses;
-    }
-
     /// One pass over the current objects. Returns only writes that change
     /// something, so an idle node writes nothing; with a publisher, only
     /// those it has not sent after a step.
@@ -629,7 +714,8 @@ impl Reconciler {
         self.pool_uids.sort();
         self.unready_pools.clear();
         for pool in &pools {
-            writes.extend(self.pool(&mut reads, pool).await);
+            let first = shares_with(pool, &pools);
+            writes.extend(self.pool(&mut reads, pool, first).await);
         }
         self.flush(&mut writes).await;
         // A bad name never reaches an lvm argv, not even through lvs.
@@ -656,11 +742,14 @@ impl Reconciler {
         let mut snaps: Vec<&Snapshot> = snapshots.iter().map(AsRef::as_ref).collect();
         snaps.sort_by_key(|s| s.name_any());
         let round_of = |vol: &Volume, s: &Snapshot| s.is_of(vol) && replicated::in_round(s);
+        self.set_aside_orphan_files(&vols);
         for vol in &vols {
             writes.extend(self.freeze(vol, &snaps).await);
-            if let Some(w) = self.volume(&mut reads, &pools, snapshots, vol).await {
-                writes.push(w);
-            }
+            let write = self.volume(&mut reads, &pools, snapshots, vol).await;
+            // Before the write that drops this node's entry: a delete waits
+            // for one or the other.
+            writes.extend(self.old_copies_write(&mut reads, &pools, vol).await);
+            writes.extend(write);
             self.flush(&mut writes).await;
             // Right after its volume: a frozen volume never waits for the
             // others, and the take window never runs out on their account.
@@ -692,10 +781,16 @@ impl Reconciler {
         writes
     }
 
-    async fn pool(&mut self, reads: &mut Reads, pool: &Pool) -> Vec<StatusWrite> {
+    /// `first`: the older Pool on the same thin pool, if any.
+    async fn pool(
+        &mut self,
+        reads: &mut Reads,
+        pool: &Pool,
+        first: Option<String>,
+    ) -> Vec<StatusWrite> {
         let (vg, thin) = (&pool.spec.vg, &pool.spec.thin_pool);
         let mut built = None;
-        let probed = match (invalid_name(pool), &self.lvm_unsupported) {
+        let probed: Probed = match (invalid_name(pool), &self.lvm_unsupported) {
             (Some(e), _) => Err((REASON_INVALID_NAME, e)),
             (None, Some(e)) => Err((REASON_LVM_UNSUPPORTED, e.clone())),
             (None, None) if pool.spec.devices.is_some() => {
@@ -717,19 +812,8 @@ impl Reconciler {
             (None, None) => self.probe_pool(reads, vg, thin).await,
         };
         let generation = pool.metadata.generation;
-        let (status, reason, message) = match &probed {
-            // Capacity and chunk stay in the write: existing volumes go on.
-            Ok((_, Some(sick))) => (condition::FALSE, REASON_UNAVAILABLE, sick.clone()),
-            Ok((_, None)) => (
-                condition::TRUE,
-                REASON_READY,
-                built
-                    .as_ref()
-                    .and_then(|o| o.note.clone())
-                    .unwrap_or_default(),
-            ),
-            Err((reason, e)) => (condition::FALSE, *reason, e.clone()),
-        };
+        let note = built.as_ref().and_then(|o| o.note.clone());
+        let (status, reason, message) = availability(pool, &probed, first, note);
         let capacity = probed.map(|(c, _)| c).map_err(|(_, e)| e);
         if status == condition::FALSE {
             tracing::warn!(pool = pool.name_any(), error = %message, "pool unavailable");
@@ -797,12 +881,7 @@ impl Reconciler {
     /// volumes if it is unhealthy. Pool zeroing is switched on first:
     /// without it a new thin LV can expose blocks of deleted ones.
     /// The VG read here serves every volume of the pass.
-    async fn probe_pool(
-        &self,
-        reads: &mut Reads,
-        vg: &str,
-        thin: &str,
-    ) -> Result<(PoolCapacity, Option<String>), (&'static str, String)> {
+    async fn probe_pool(&self, reads: &mut Reads, vg: &str, thin: &str) -> Probed {
         let unavailable = |e: String| (REASON_UNAVAILABLE, e);
         let mut lvs = reads.lvs(&self.lvm, vg).await.map_err(unavailable)?;
         if lvs
@@ -813,6 +892,19 @@ impl Reconciler {
             let res = self.lvm.enable_zeroing(vg, thin).await;
             reads.invalidate(vg);
             res.map_err(|e| (REASON_ZEROING_DISABLED, e.to_string()))?;
+            lvs = reads.lvs(&self.lvm, vg).await.map_err(unavailable)?;
+        }
+        // A volume's own activation brings its pool up, but nothing is placed
+        // on a pool without figures. One with LVs may be down for a repair.
+        if lvs
+            .iter()
+            .any(|r| r.name == thin && r.thin_pool && !r.active)
+            && storage::thin_lvs(&lvs, thin).next().is_none()
+        {
+            tracing::info!(vg, thin, "activating the empty thin pool");
+            let res = self.lvm.activate(vg, thin).await;
+            reads.invalidate(vg);
+            res.map_err(|e| unavailable(e.to_string()))?;
             lvs = reads.lvs(&self.lvm, vg).await.map_err(unavailable)?;
         }
         reads.vg(&self.lvm, vg).await.map_err(unavailable)?;
@@ -941,6 +1033,7 @@ impl Reconciler {
                     Err(LV_LOST.to_owned())
                 } else {
                     self.create_lv(
+                        reads,
                         &rows,
                         source_snapshot(vol, snapshots),
                         place,
@@ -1005,8 +1098,10 @@ impl Reconciler {
 
     /// Create or restore a missing LV. A DRBD backing LV carries the new tag
     /// from lvcreate on, so it never exists untagged.
+    #[allow(clippy::too_many_arguments)]
     async fn create_lv(
         &self,
+        reads: &mut Reads,
         rows: &[Lv],
         source: Option<&Snapshot>,
         place: &Place,
@@ -1033,7 +1128,7 @@ impl Reconciler {
                 None
             };
             let tags: Vec<&str> = tags.iter().copied().chain(from.as_deref()).collect();
-            return self.restore(rows, place, snap, lv, &tags).await;
+            return self.restore(reads, rows, place, snap, lv, &tags).await;
         }
         tracing::info!(lv, vg = place.vg, bytes = desired, "creating volume LV");
         self.lvm
@@ -1054,6 +1149,7 @@ impl Reconciler {
     /// A missing source is an error, never an empty LV: the caller asked for data.
     async fn restore(
         &self,
+        reads: &mut Reads,
         rows: &[Lv],
         place: &Place,
         snap: &Snapshot,
@@ -1088,19 +1184,25 @@ impl Reconciler {
             ));
         }
         let vg = place.vg.as_str();
-        let tagged = self.lvm.tags(vg).await.map_err(|e| e.to_string())?;
-        let source_tags = tagged.get(&source).map_or(&[][..], Vec::as_slice);
+        let source_tags = reads.tagged(&self.lvm, vg, &source).await?.tags;
         let uid = snap.metadata.uid.as_deref().unwrap_or_default();
-        if !matches!(snap_tags(source_tags, uid), SnapTags::Own(_)) {
+        if !matches!(snap_tags(&source_tags, uid), SnapTags::Own(_)) {
             return Err(format!(
                 "snapshot LV {vg}/{source} has no tag of this snapshot: not its copy"
             ));
         }
+        // What the source's clean tag says holds for the copy as well; a
+        // local volume, restored without tags, has no use for it.
+        let clean = source_tags
+            .iter()
+            .map(String::as_str)
+            .find(|t| !tags.is_empty() && t.starts_with(storage::CLEAN_TAG_PREFIX));
+        let tags: Vec<&str> = tags.iter().copied().chain(clean).collect();
         tracing::info!(lv, source, vg, "restoring volume LV from snapshot");
         // LVM copies no tags to a thin snapshot, so the copy never carries
         // the snap tag; the host suite checks it.
         self.lvm
-            .restore(vg, &source, lv, tags)
+            .restore(vg, &source, lv, &tags)
             .await
             .map_err(|e| e.to_string())
     }
@@ -1297,6 +1399,9 @@ impl Reconciler {
         lv: &str,
         prev: SnapshotAck,
     ) -> Option<SnapshotAck> {
+        if !self.digests.enabled() {
+            return None;
+        }
         let uid = snap.metadata.uid.clone()?;
         if let Some(d) = self.digests.result(&uid) {
             return Some(SnapshotAck {
@@ -1324,6 +1429,25 @@ impl Reconciler {
                 return None;
             }
         }
+        let tags = match reads.tags(&self.lvm, &place.vg, lv).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(snapshot = name, error = %e, "no digest: tag read failed");
+                return None;
+            }
+        };
+        let Some(bytes) = storage::tagged_bytes(&tags, storage::CLEAN_TAG_PREFIX) else {
+            let job = clean::Job {
+                uid,
+                snapshot: name.clone(),
+                vg: place.vg,
+                lv: lv.to_owned(),
+            };
+            if let Cleaning::Failed(e) = self.cleanings.want(job) {
+                tracing::debug!(snapshot = name, error = %e, "no digest: snapshot LV not clean");
+            }
+            return None;
+        };
         let first = vols.iter().any(|v| {
             v.metadata.deletion_timestamp.is_none() && v.restoring().is_some_and(|s| s.is(snap))
         });
@@ -1332,6 +1456,7 @@ impl Reconciler {
             snapshot: name,
             vg: place.vg,
             lv: lv.to_owned(),
+            bytes,
             first,
         });
         None
@@ -1725,7 +1850,7 @@ impl Reconciler {
             .await?
             .into_iter()
             .filter(|t| {
-                crate::drbd::is_md_tag(t) || t == storage::NEW_TAG || storage::is_from_tag(t)
+                crate::drbd::is_md_tag(t) || t == storage::NEW_TAG || storage::is_copy_tag(t)
             })
             .collect();
         tracing::info!(lv, origin, vg = place.vg, "taking snapshot");
@@ -2131,8 +2256,8 @@ fn holder_missing(status: &model::SnapshotStatus) -> bool {
         .is_some_and(|n| holders < usize::try_from(n).unwrap_or(usize::MAX))
 }
 
-/// A single-replica source has no DRBD superblock to bound the digest, and
-/// a single copy nothing to match.
+/// A single-replica source has no DRBD superblock to clean, and a single
+/// copy nothing to match.
 fn wants_digest(status: &model::SnapshotStatus) -> bool {
     status.source_replicas.is_some_and(|n| n != 1)
 }

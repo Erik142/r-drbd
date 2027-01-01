@@ -24,7 +24,8 @@ All four kinds are cluster scoped, in group `r-drbd.io/v1alpha1`.
 - **NodeDisks**: the whole disks of one node, as its agent sees them; read-only.
 
 Nodes are the Kubernetes Node objects.
-A node's DRBD address is its InternalIP.
+A node's DRBD address is its InternalIP, recorded in the Volume's assignment.
+It stays there when the Node object is deleted, so the remaining replicas keep working.
 
 ## Local and replicated volumes
 
@@ -36,7 +37,7 @@ A node's DRBD address is its InternalIP.
 Replicated volumes use DRBD quorum.
 With 2 replicas, a third node holds a diskless tiebreaker so a single failure keeps quorum.
 That third node needs DRBD but no Pool.
-A volume placed while no third node is live starts without one; the controller adds it, with a `TiebreakerAdded` Event, once a node is live and the volume is initialized and settled (no eviction, resolution, snapshot or split brain).
+A volume placed while no third node is live starts without one; the controller adds it, with a `TiebreakerAdded` Event, once a node is free and the volume is Ready and settled (no eviction, resolution, snapshot or split brain).
 
 ## Tiers
 
@@ -61,7 +62,7 @@ r-drbd never moves a replica on its own; you ask for it with `spec.evict` (see [
 Every object reports typed, watchable status.
 
 - Pool: capacity, chunk size, the Volumes using it, an `Available` condition.
-- Volume: phase, primary node, usable size, one entry per replica (disk state, sync progress, peers, quorum, device path, last error) and conditions `Ready`, `Degraded`, `QuorumLost`, `SplitBrain`, `PeerUnreachable`.
+- Volume: phase, primary node, usable size, one entry per replica (disk state, sync progress, peers, quorum, device path, last error) and conditions `Ready`, `Degraded`, `QuorumLost`, `SplitBrain`, `PeerUnreachable`, `AttachmentFailed`.
 - Snapshot: phase, size, one acknowledgement per node and a `Ready` condition.
 - NodeDisks: every whole disk of the node with its state, and the count of `Blank` ones.
 

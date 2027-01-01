@@ -8,6 +8,9 @@ spec:
     matchLabels: {app: r-drbd-agent}
   updateStrategy:
     type: RollingUpdate
+  # A container counts as Ready once it starts: without this an agent that
+  # exits after a few seconds would replace the good one on every node.
+  minReadySeconds: 30
   template:
     metadata:
       labels: {app: r-drbd-agent}
@@ -23,7 +26,7 @@ spec:
         - operator: Exists
       containers:
         - name: agent
-          image: ghcr.io/epheo/r-drbd:sha-d109d95
+          image: ghcr.io/epheo/r-drbd:v0.1.1
           imagePullPolicy: IfNotPresent
           args: ["agent"]
           securityContext:

@@ -47,9 +47,15 @@ spec:
         - {key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30}
       containers:
         - name: controller
-          image: ghcr.io/epheo/r-drbd:sha-d109d95
+          image: ghcr.io/epheo/r-drbd:v0.1.1
           imagePullPolicy: IfNotPresent
           args: ["controller"]
+          # No runAsUser: OpenShift assigns one and refuses any other.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
           env:
             - name: CSI_ENDPOINT
               value: unix:///csi/csi.sock
@@ -66,6 +72,13 @@ spec:
             - {name: socket-dir, mountPath: /csi}
         - name: csi-provisioner
           image: registry.k8s.io/sig-storage/csi-provisioner:v6.3.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          resources:
+            requests: {cpu: 5m, memory: 20Mi}
           args:
             - --csi-address=/csi/csi.sock
             - --feature-gates=Topology=true
@@ -87,16 +100,37 @@ spec:
             - {name: socket-dir, mountPath: /csi}
         - name: csi-attacher
           image: registry.k8s.io/sig-storage/csi-attacher:v4.13.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          resources:
+            requests: {cpu: 5m, memory: 20Mi}
           args: ["--csi-address=/csi/csi.sock", "--leader-election=true", "--timeout=60s", "--v=2"]
           volumeMounts:
             - {name: socket-dir, mountPath: /csi}
         - name: csi-resizer
           image: registry.k8s.io/sig-storage/csi-resizer:v2.2.1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          resources:
+            requests: {cpu: 5m, memory: 20Mi}
           args: ["--csi-address=/csi/csi.sock", "--leader-election=true", "--timeout=60s", "--v=2"]
           volumeMounts:
             - {name: socket-dir, mountPath: /csi}
         - name: csi-snapshotter
           image: registry.k8s.io/sig-storage/csi-snapshotter:v8.6.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          resources:
+            requests: {cpu: 5m, memory: 20Mi}
           args: ["--csi-address=/csi/csi.sock", "--leader-election=true", "--timeout=60s", "--v=2"]
           volumeMounts:
             - {name: socket-dir, mountPath: /csi}

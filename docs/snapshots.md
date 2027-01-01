@@ -26,7 +26,7 @@ Install the external-snapshotter CRDs and snapshot controller first.
         persistentVolumeClaimName: demo
 
 The CSI driver creates a Snapshot object; `kubectl get snapshots` shows its volume, phase and size.
-A CreateSnapshot retry under the same name replaces a Failed Snapshot with a new attempt, answers not ready while a lost status is being rebuilt, and refuses a Lost Snapshot with FailedPrecondition: take a new snapshot under another name (see [Operations](operations.md#a-lost-snapshot-status)).
+A CreateSnapshot retry under the same name replaces a Failed Snapshot with a new attempt, answers DeadlineExceeded while the snapshot is not Ready, and refuses a Lost Snapshot with FailedPrecondition: take a new snapshot under another name (see [Operations](operations.md#a-lost-snapshot-status)).
 
 A snapshot of a replicated volume waits in Pending, saying why in `lastError`, until:
 
@@ -34,10 +34,14 @@ A snapshot of a replicated volume waits in Pending, saying why in `lastError`, u
 - every replica's agent is reachable;
 - every diskful replica is UpToDate, and every diskful or attached replica is connected to every diskful replica;
 - every diskful replica applied the current spec;
-- no other snapshot of the same volume is suspending or taking.
+- no other snapshot of the same volume is suspending or taking;
+- no diskful replica's thin pool has more than 80 percent of its metadata used;
 - at most one replica is Primary: no snapshot runs during a two-Primary live migration.
 
 A replica whose agent is down holds every snapshot of its volume; evict or detach it to take one.
+A snapshot that could not start within an hour ends Failed.
+
+Until it is Ready the VolumeSnapshot has neither a handle nor a creation time, and CreateSnapshot is called again: thaw an application you froze only once `readyToUse` is true.
 
 Then:
 
@@ -49,8 +53,13 @@ Then:
 
 Each node's copy is crash-consistent.
 The copies of one snapshot can still differ: a page rewritten while it is written out can reach each node's disk in another version.
-So once Ready, each node holding a copy of a replicated snapshot hashes it in the background, one snapshot at a time per node, at idle IO priority, and acks the digest:
-a sha256 over 4 MiB chunks, up to the DRBD device size the copy's own metadata records.
+So once Ready, each node holding a copy of a replicated snapshot works on it in the background:
+
+1. It cleans the copy: it zeroes the source's DRBD metadata, which lies past the data and differs between nodes.
+   This is the only write a snapshot LV ever gets; the source volume is not touched.
+   The LV is tagged `r-drbd.clean.<bytes>`, the byte where its data ends.
+2. It hashes the data, one snapshot at a time per node, at idle IO priority, checks that only zeroes follow, and acks the digest: a sha256 over 4 MiB chunks.
+
 Once every holder acked, the controller writes `status.copiesIdentical`: true when all digests match; false otherwise, with a Warning Event `ImageCopiesDiffer` naming each holder's digest.
 Snapshots are crash-consistent: no file system is frozen or flushed first, so data still in a page cache is not in the snapshot, as after a power loss.
 For application consistency, quiesce the application (for example with a pre-snapshot hook) before taking the VolumeSnapshot.
@@ -62,6 +71,8 @@ Each node keeps its own deadlines, on its own clock:
 - it resumes IO 4 minutes after its own suspend, even when the controller or the API server is gone; the snapshot then fails unless every copy was already taken.
 
 So IO stays frozen about 4 minutes at most.
+An agent that stops mid round, for an update say, first ends its part: it fails the round unless its copy is already taken, and resumes IO once the API server has stored that.
+When the API server does not answer, IO stays frozen until the next agent runs on that node.
 A node resumes before its deadline only when the Snapshot whose round froze its IO reaches a phase past the round; one whose phase vanished keeps IO frozen up to the deadline, so every copy of a round is taken inside one freeze.
 A node that is no longer suspended when it should be (a reboot, a resume on its deadline) fails the snapshot.
 A replica attached during the round never suspended, so it fails the snapshot too.
@@ -113,8 +124,9 @@ Rules:
 - A Ready snapshot with fewer holders than its source had replicas (an ack lost) has every node without an ack search for its LV by the uid tag and ack a copy it finds.
 - A snapshot rebuilding a lost status (phase `Discovering`) is waited for: CreateVolume writes nothing until its size is known again, and the replicas of a restore already placed wait for their copies rather than start empty.
   A Lost one is refused: CreateVolume answers FailedPrecondition, and a restore already placed fails with reason `SnapshotLost`.
-- A replicated restore larger than its snapshot starts at the snapshot's size, then grows online; the new area syncs, zero blocks as discards.
-  The claim is usable once the volume is Ready at the requested size.
+- A replicated restore starts at the requested size, also when that is larger than the snapshot: past the snapshot's data every copy holds only zeroes, so nothing has to grow or sync.
+- A restore right after its snapshot first waits until each node has cleaned its copy.
+  A copy that cannot be cleaned is still used, but the volume then syncs in full from the first node.
 - A full thin pool for an empty replica stays an error.
   The first replica must hold its copy: without it the restore does not start.
 - The requested size may be larger than the snapshot; it may not be smaller.

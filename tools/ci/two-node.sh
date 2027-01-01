@@ -3,133 +3,32 @@
 # worker, both with a spare disk; NODES=3 adds node3, a worker without one
 # that only holds tiebreakers. The PR's image and deploy/base, one Pool
 # built from a blank disk, one on a VG made by hand, then smoke checks of
-# what one host cannot show. Each wait is bounded; on failure the cluster
-# state, the r-drbd logs and every node's journal land in $WORKDIR/logs.
+# what one host cannot show. Each wait is bounded.
+# AWAIT_IMAGE=1: the archive comes from this run's image job, after the boot.
 # Usage: two-node.sh DISK_DIR IMAGE_ARCHIVE
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 DISK=$(realpath "$1")
-image=$(realpath "$2")
+image=$(realpath -m "$2")
 WORKDIR=$(realpath -m "${WORKDIR:-$(mktemp -d)}")
 NODES=${NODES:-2}
 mkdir -p "$WORKDIR"
-# shellcheck source=vm.sh
-. "$here/vm.sh"
+# shellcheck source=cluster.sh
+. "$here/cluster.sh"
 
-NS=r-drbd-ci
-SYS=r-drbd-system
-VMS=$(seq 1 "$NODES")
-k() { kubectl --kubeconfig "$WORKDIR/kubeconfig" "$@"; }
-kn() { k -n "$NS" "$@"; }
-
-# Host memory and each VM's resident size, every 10 s.
-mem_watch() {
-    local n pid
-    while sleep 10; do
-        printf '%s host_used_mib=%s' "$(date +%T)" "$(free -m | awk '/^Mem:/ {print $3}')"
-        for n in $VMS; do
-            pid=$(sudo cat "$WORKDIR/qemu$n.pid" 2>/dev/null) || continue
-            printf ' vm%s_rss_mib=%s' "$n" "$(($(ps -o rss= -p "$pid" || echo 0) / 1024))"
-        done
-        echo
-    done >> "$WORKDIR/logs/memory.log"
-}
-
-mem_peaks() {
-    awk '{for (i = 2; i <= NF; i++) {split($i, kv, "="); if (kv[2] > max[kv[1]]) max[kv[1]] = kv[2]}}
-        END {for (f in max) printf "peak %s %s\n", f, max[f]}' "$WORKDIR/logs/memory.log" | sort
-    local n
-    for n in $VMS; do echo "node$n: $(vm "$n" free -m | awk '/^Mem:/ {print "guest used " $3 " of " $2 " MiB"}')"; done
-}
-
-diagnostics() {
-    {
-        k get nodes -o wide
-        k get pools.r-drbd.io,volumes.r-drbd.io,snapshots.r-drbd.io -o yaml
-        k get pv,volumesnapshotcontents
-        kn get pvc,volumesnapshots,pods -o wide
-        k get events -A --sort-by=.lastTimestamp | tail -80
-    } > "$WORKDIR/logs/cluster.log" 2>&1 || true
-    k -n "$SYS" logs --all-containers --prefix --timestamps -l 'app in (r-drbd-agent, r-drbd-controller)' \
-        --tail=-1 --max-log-requests=20 > "$WORKDIR/logs/r-drbd.log" 2>&1 || true
-    local p
-    for p in $(kn get pods -o name 2>/dev/null); do
-        kn logs "$p" > "$WORKDIR/logs/pod-${p#pod/}.log" 2>&1 || true
-    done
-    # shellcheck disable=SC2086
-    vm_logs $VMS
-}
-
-cleanup() {
-    local rc=$?
-    kill "${MEM_PID:-}" 2>/dev/null || true
-    if [ "$rc" != 0 ]; then
-        log "FAILED (rc=$rc): logs in $WORKDIR/logs"
-        diagnostics
-    fi
-    exit "$rc"
-}
-
-# --- Cluster ---------------------------------------------------------------
-vm_tools
-vm_net_bridge
-trap cleanup EXIT
-mem_watch &
-MEM_PID=$!
-vm_boot 1 5120 8
-vm_boot 2 "${WORKER_MEM:-5120}" 8
-[ "$NODES" = 3 ] && vm_boot 3 "${WORKER_MEM:-5120}" 1
-# shellcheck disable=SC2086
-vm_ssh_up $VMS
-# shellcheck disable=SC2086
-vm_join $VMS
-vm_kubeconfig "$WORKDIR/kubeconfig"
-k get crd volumesnapshots.snapshot.storage.k8s.io >/dev/null || die "no VolumeSnapshot CRD on the cluster"
-
-log "loading the PR image on every node"
-for n in $VMS; do
-    vm_put "$n" "$image" /root/r-drbd.tar
-    vm "$n" skopeo copy -q oci-archive:/root/r-drbd.tar containers-storage:localhost/r-drbd:ci
-done
-
+cluster_up 8 8 1
+image_load
 log "deploying the PR's deploy/base"
-k apply --server-side -k "$here/deploy" >/dev/null
-k -n "$SYS" rollout status ds/r-drbd-agent --timeout=300s
-k -n "$SYS" rollout status deploy/r-drbd-controller --timeout=300s
-
-log "Pools: node1 from a blank disk, node2 on a VG made by hand"
-vm 2 vgcreate -q ci-vg /dev/disk/by-id/virtio-data2
-vm 2 lvcreate -q -y --type thin-pool -l 90%FREE -n thin ci-vg
-k apply -f - <<EOF
-apiVersion: r-drbd.io/v1alpha1
-kind: Pool
-metadata: {name: node1-devices}
-spec:
-  node: node1
-  tier: nvme
-  vg: ci-devices
-  thinPool: thin
-  devices: [/dev/disk/by-id/virtio-data1]
-  reclaimPolicy: Delete
----
-apiVersion: r-drbd.io/v1alpha1
-kind: Pool
-metadata: {name: node2-vg}
-spec: {node: node2, tier: nvme, vg: ci-vg, thinPool: thin}
-EOF
-k wait pools.r-drbd.io --all --for=condition=Available --timeout=300s
-
-k create namespace "$NS" >/dev/null
-k label --overwrite namespace "$NS" pod-security.kubernetes.io/enforce=privileged >/dev/null
-# Already on every node: the checks pull nothing.
-UTIL=$(k -n openshift-ovn-kubernetes get ds ovnkube-node -o jsonpath='{.spec.template.spec.containers[0].image}')
+deploy "$here/deploy"
+pools_12
 
 # --- Chaos -------------------------------------------------------------------
 # CHAOS=1 runs the fault tests on this cluster in place of the smoke checks.
 if [ -n "${CHAOS:-}" ]; then
     log "chaos tests"
-    (cd "$here/../.." && WORKDIR="$WORKDIR" KUBECONFIG="$WORKDIR/kubeconfig" \
+    export WORKDIR
+    (cd "$here/../.." && KUBECONFIG="$WORKDIR/kubeconfig" \
         R_DRBD_CHAOS_VM="$here/vm-exec.sh" R_DRBD_CHAOS_NS="$NS" R_DRBD_CHAOS_IMAGE="$UTIL" \
         cargo test --locked -p r-drbd --test chaos -- --ignored --test-threads=1 --nocapture)
     vm_same_boot 1
@@ -137,62 +36,6 @@ if [ -n "${CHAOS:-}" ]; then
     log "chaos lane passed"
     exit 0
 fi
-
-# --- Helpers -----------------------------------------------------------------
-pvc() { # pvc NAME CLASS SIZE [SNAPSHOT]
-    local src=""
-    [ -z "${4:-}" ] || src="dataSource: {apiGroup: snapshot.storage.k8s.io, kind: VolumeSnapshot, name: $4}"
-    kn apply -f - <<EOF
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata: {name: $1}
-spec:
-  storageClassName: $2
-  accessModes: [ReadWriteOnce]
-  resources: {requests: {storage: $3}}
-  $src
-EOF
-}
-
-pod() { # pod NAME NODE CLAIM [SCRIPT]: the claim at /data; waits for Ready
-    kn apply -f - <<EOF
-apiVersion: v1
-kind: Pod
-metadata: {name: $1}
-spec:
-  nodeSelector: {kubernetes.io/hostname: $2}
-  restartPolicy: Never
-  terminationGracePeriodSeconds: 1
-  containers:
-  - name: c
-    image: $UTIL
-    command: [sh, -c, '${4:-sleep infinity}']
-    volumeMounts: [{name: d, mountPath: /data}]
-  volumes: [{name: d, persistentVolumeClaim: {claimName: $3}}]
-EOF
-    kn wait "pod/$1" --for=condition=Ready --timeout=300s >/dev/null
-}
-
-px() { kn exec "$1" -- sh -c "$2"; }
-gone() { kn delete --wait --timeout=300s "$@" >/dev/null; }
-
-snap() { # snap NAME CLAIM: waits for readyToUse
-    kn apply -f - <<EOF
-apiVersion: snapshot.storage.k8s.io/v1
-kind: VolumeSnapshot
-metadata: {name: $1}
-spec: {volumeSnapshotClassName: r-drbd, source: {persistentVolumeClaimName: $2}}
-EOF
-    kn wait "volumesnapshot/$1" --for=jsonpath='{.status.readyToUse}'=true --timeout=300s >/dev/null
-}
-
-volume() { kn get pvc "$1" -o jsonpath='{.spec.volumeName}'; }
-phase() { k get volumes.r-drbd.io "$1" -o jsonpath='{.status.phase}'; }
-phase_is() { [ "$(phase "$1")" = "$2" ]; }
-write_pattern() { px "$1" 'dd if=/dev/urandom of=/data/pattern bs=1M count=64 conv=fsync status=none && sha256sum /data/pattern'; }
-read_pattern() { px "$1" 'sha256sum /data/pattern'; }
-size_gib() { px "$1" 'df -B1G --output=size /data | tail -1 | tr -d " "'; }
-grew() { [ "$(size_gib "$1")" -ge "$2" ]; }
 
 # --- Local volumes -----------------------------------------------------------
 local_volume() { # local_volume N: provision, mount, write, snapshot, restore, expand, delete
@@ -213,13 +56,11 @@ local_volume() { # local_volume N: provision, mount, write, snapshot, restore, e
     gone pvc "local$n"
     log "ok: local volume on node$n"
 }
-log "local volume on node1 and node2, at once"
+log "local volume on node1 and node2, beside the replicated checks"
 local_volume 1 &
 l1=$!
 local_volume 2 &
 l2=$!
-wait "$l1" || die "local volume on node1"
-wait "$l2" || die "local volume on node2"
 
 # --- Replicated volume -------------------------------------------------------
 log "replicas 2: write on node1, read on node2"
@@ -239,25 +80,22 @@ if [ "$NODES" = 3 ]; then
     [ "$role" = tiebreaker ] || die "$REP: node3 is '$role', not the tiebreaker"
 fi
 
-log "snapshot of replicas 2, restored with no resync"
+log "snapshot of replicas 2, restored to twice its size with no resync"
 pod rep-a node1 rep
 snap rep-snap rep
-handle=$(k get volumesnapshotcontent "$(kn get volumesnapshot rep-snap -o jsonpath='{.status.boundVolumeSnapshotContentName}')" \
-    -o jsonpath='{.status.snapshotHandle}')
-identical() { [ "$(k get snapshots.r-drbd.io "$handle" -o jsonpath='{.status.copiesIdentical}')" = true ]; }
-retry 300 "$handle copiesIdentical" identical
-pvc rep-restore r-drbd-replicated 1Gi rep-snap
+handle=$(handle_of rep-snap)
+retry 300 "$handle copiesIdentical" identical "$handle"
+pvc rep-restore r-drbd-replicated 2Gi rep-snap
 pod rep-restore node1 rep-restore
 RESTORE=$(volume rep-restore)
 retry 300 "$RESTORE Ready" phase_is "$RESTORE" Ready
+retry 180 "rep-restore has 2 GiB" grew rep-restore 2
 [ "$(read_pattern rep-restore)" = "$sum" ] || die "rep-restore: data differs from the source"
-# DRBD logs every replication state change to the kernel log.
-for n in 1 2; do
-    klog=$(vm "$n" journalctl -k -b --no-pager | grep -F "$RESTORE" || true)
-    [ -n "$klog" ] || die "node$n: no kernel log line for $RESTORE"
-    if grep -E 'SyncSource|SyncTarget' <<< "$klog"; then die "$RESTORE resynced on node$n"; fi
-done
+no_sync_since "$RESTORE" 0
 gone pod rep-restore
+# The source's DRBD metadata differed between the nodes and lies inside the
+# larger disk.
+replicas_equal "$RESTORE" 1 ci-devices 2 ci-vg
 gone pvc rep-restore
 gone volumesnapshot rep-snap
 
@@ -268,29 +106,8 @@ retry 300 "$REP Ready after the expand" phase_is "$REP" Ready
 [ "$(read_pattern rep-a)" = "$sum" ] || die "rep: data changed by the expand"
 gone pod rep-a
 
-# Each file is written and fsynced, then summed; the writer stops at the
-# stop file and exits non-zero on the first IO error.
-# One line: it lands in a YAML flow scalar.
-WRITER='set -e; rm -f /data/stop; i=0; : > /data/sums; while [ ! -e /data/stop ]; do dd if=/dev/urandom of=/data/f$i bs=256k count=1 conv=fsync status=none; sha256sum /data/f$i >> /data/sums; i=$((i+1)); sleep 0.5; done; sync; echo wrote $i'
-written() { px rep-io 'wc -l < /data/sums'; }
-stop_writer() {
-    px rep-io 'touch /data/stop'
-    kn wait pod/rep-io --for=jsonpath='{.status.phase}'=Succeeded --timeout=120s >/dev/null ||
-        die "the writer failed: $(kn logs rep-io | tail -5)"
-}
-verify_on() { # verify_on NODE: every file the writer summed reads back there
-    pod rep-check "$1" rep
-    px rep-check 'cd /data && sha256sum -c --quiet sums' || die "rep: data differs on $1"
-    gone pod rep-check
-}
-
-agents() { k -n "$SYS" get pod -l app=r-drbd-agent -o jsonpath='{range .items[*]}{.metadata.name} {.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'; }
-agents_replaced() { # every agent pod new and Ready
-    local now
-    now=$(agents)
-    [ "$(grep -c ' True$' <<< "$now")" = "$NODES" ] && [ "$(wc -l <<< "$now")" = "$NODES" ] &&
-        ! grep -qxF -f <(cut -d' ' -f1 <<< "$old_agents") <(cut -d' ' -f1 <<< "$now")
-}
+wait "$l1" || die "local volume on node1"
+wait "$l2" || die "local volume on node2"
 
 log "agent restart during IO"
 pod rep-io node1 rep "$WRITER"
@@ -298,12 +115,10 @@ sleep 10
 old_agents=$(agents)
 k -n "$SYS" delete pod -l app=r-drbd-agent --wait=false >/dev/null
 retry 300 "every agent restarted" agents_replaced
-before=$(written)
-sleep 10
-[ "$(written)" -gt "$before" ] || die "no write went through after the agent restart"
+writes_go_on "after the agent restart"
 stop_writer
 gone pod rep-io
-verify_on node2
+verify_on node2 rep
 
 # A dead leader's Lease takes about a minute to pass on, longer than node2
 # takes to reboot: nothing would report it Degraded.
@@ -331,9 +146,7 @@ vm_monitor 2 system_reset
 retry 120 "$REP Degraded" phase_is "$REP" Degraded
 if [ "$NODES" = 3 ]; then
     # With the tiebreaker, node1 keeps quorum: writes go on.
-    before=$(written)
-    sleep 10
-    [ "$(written)" -gt "$before" ] || die "no write went through while node2 was down"
+    writes_go_on "while node2 was down"
 fi
 retry 600 "node2 back" vm 2 true
 vm_boot_id 2 > "$WORKDIR/boot2"
@@ -341,22 +154,81 @@ retry 600 "node2 Ready" _node_ready 2
 retry 600 "$REP Ready after node2 returned" phase_is "$REP" Ready
 stop_writer
 gone pod rep-io
-verify_on node2
+verify_on node2 rep
+
+# --- Split brain -------------------------------------------------------------
+agent_said() { grep -qF "$REP" < <(k -n "$SYS" logs "$(agent_on "$1")" -c agent | grep -F "$2"); }
+link_is() { # link_is STATE: node1 and node2 both report the other so
+    rep_is '{.status.replicas[?(@.node=="node1")].peers.node2}' "$1" &&
+        rep_is '{.status.replicas[?(@.node=="node2")].peers.node1}' "$1"
+}
+# Only DRBD, only between node1 and node2: node3 still gives both quorum.
+cut_link() {
+    vm 1 nft add table inet r_drbd_ci
+    vm 1 nft add chain inet r_drbd_ci in '{ type filter hook input priority -300; }'
+    vm 1 nft add rule inet r_drbd_ci in ip saddr "$(vm_ip 2)" tcp dport 11000-11999 drop
+    vm 1 nft add rule inet r_drbd_ci in ip saddr "$(vm_ip 2)" tcp sport 11000-11999 drop
+}
+mend_link() { vm 1 nft delete table inet r_drbd_ci; }
+# Read below DRBD: a Secondary does not open.
+mark_of() { # mark_of N VG
+    vm "$1" dd "if=/dev/$2/$REP" bs=1M skip=1900 count=1 iflag=direct status=none | sha256sum
+}
+
+if [ "$NODES" = 3 ]; then
+    log "split brain: a withdrawn choice discards nothing, the final one does"
+    retry 120 "$REP detached" rep_is '{.spec.attachments[*]}' ''
+    dev=/dev/drbd$(rep_get '{.spec.assignment.minor}')
+    cut_link
+    retry 120 "node1 and node2 cut" link_is Connecting
+    for n in 1 2; do
+        drbd "$n" primary --force "$REP"
+        vm "$n" dd if=/dev/urandom "of=$dev" bs=1M seek=1900 count=1 oflag=direct status=none
+        drbd "$n" secondary "$REP"
+    done
+    mark1=$(mark_of 1 ci-devices)
+    mark2=$(mark_of 2 ci-vg)
+    [ "$mark1" != "$mark2" ] || die "both sides hold the same mark"
+    mend_link
+    retry 180 "split latched" rep_is '{.status.splitPairs[*].b}' node2
+    retry 60 "both sides StandAlone" link_is StandAlone
+
+    # node2 is told to discard, cannot reach node1, then is told not to.
+    cut_link
+    rep_patch '{"spec":{"resolve":{"survivor":"node1"}}}'
+    retry 120 "node2 set to discard" agent_said 2 "discarding local data"
+    retry 60 "both sides Connecting" link_is Connecting
+    rep_patch '{"spec":{"resolve":null}}'
+    retry 120 "node2 dropped the flag" agent_said 2 "new connection without a discard flag"
+    mend_link
+    retry 180 "split again" link_is StandAlone
+    [ "$(mark_of 2 ci-vg)" = "$mark2" ] || die "node2 discarded its data for a withdrawn choice"
+
+    rep_patch '{"spec":{"resolve":{"survivor":"node2"}}}'
+    retry 300 "resolve cleared" rep_is '{.spec.resolve}' ''
+    retry 300 "$REP Ready after the split" phase_is "$REP" Ready
+    [ "$(mark_of 1 ci-devices)" = "$mark2" ] || die "node1 does not hold the survivor's data"
+    [ "$(mark_of 2 ci-vg)" = "$mark2" ] || die "the survivor lost its data"
+fi
 
 # --- Teardown ----------------------------------------------------------------
 log "delete everything: no LV, DRBD resource or resource file left"
 gone pvc rep
-no_volumes() { [ -z "$(k get volumes.r-drbd.io -o name)" ] && [ -z "$(k get pv -o name)" ]; }
+no_volumes() {
+    local v p
+    v=$(k get volumes.r-drbd.io -o name) && p=$(k get pv -o name) && [ -z "$v$p" ]
+}
 retry 300 "every Volume and PV gone" no_volumes
 for n in 1 2; do
     vg=ci-vg
     [ "$n" = 1 ] && vg=ci-devices
-    lvs=$(vm "$n" lvs --noheadings -o lv_name "$vg" | tr -d ' ' | grep -vx thin || true)
+    # Read first: in a pipe with grep, a failed lvs would read as no LV.
+    lvs=$(vm "$n" lvs --noheadings -o lv_name "$vg") || die "node$n: lvs failed"
+    lvs=$(tr -d ' ' <<< "$lvs" | grep -vx thin || true)
     [ -z "$lvs" ] || die "node$n: LVs left: $lvs"
 done
 for n in $VMS; do
-    agent=$(k -n "$SYS" get pod -l app=r-drbd-agent --field-selector "spec.nodeName=node$n" -o name)
-    res=$(k -n "$SYS" exec "$agent" -c agent -- drbdsetup status)
+    res=$(drbd "$n" status)
     # With none, drbdsetup prints a comment line.
     res=$(grep -v '^#' <<< "$res" || true)
     [ -z "$res" ] || die "node$n: DRBD resources left: $res"
@@ -366,9 +238,18 @@ done
 
 log "Pools deleted: the built VG goes, the hand-made one stays"
 k delete pools.r-drbd.io --all --wait --timeout=300s >/dev/null
-devices_vg_gone() { ! vm 1 vgs ci-devices; }
+devices_vg_gone() {
+    local vgs
+    vgs=$(vm 1 vgs --noheadings -o vg_name) && ! grep -qw ci-devices <<< "$vgs"
+}
 retry 300 "node1 VG ci-devices removed" devices_vg_gone
 vm 2 lvs ci-vg/thin >/dev/null || die "node2: the hand-made thin pool is gone"
+
+log "no call was refused by RBAC"
+for p in $(k -n "$SYS" get pod -o name); do
+    denied=$(k -n "$SYS" logs "$p" --all-containers | grep -iF 'forbidden' | head -5 || true)
+    [ -z "$denied" ] || die "$p: $denied"
+done
 
 vm_same_boot 1
 vm_same_boot 2

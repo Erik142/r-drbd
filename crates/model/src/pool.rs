@@ -40,7 +40,7 @@ pub struct PoolSpec {
     #[schemars(length(min = 1, max = 253))]
     #[x_kube(validation = Rule::new("self == oldSelf").message("node is immutable"))]
     pub node: String,
-    #[schemars(length(min = 1, max = 253))]
+    #[schemars(length(min = 1, max = 63))]
     #[x_kube(validation = Rule::new("self == oldSelf").message("tier is immutable"))]
     pub tier: String,
     /// LVM names only (keys::LVM_NAME_PATTERN): anything else would reach
@@ -133,6 +133,10 @@ pub enum DeviceState {
 pub struct DeviceStatus {
     pub path: String,
     pub state: DeviceState,
+    /// The disk was a PV of this Pool's own VG and has not read Blank since:
+    /// it can still hold the VG while it is Missing or unreadable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_member: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +146,10 @@ pub struct DeviceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
+
+/// Thin pool metadata use past which nothing new goes in: a pool whose
+/// metadata fills up stops every LV in it.
+pub const METADATA_FULL_PERCENT: u32 = 80;
 
 /// A full thin pool stalls or fails writes on every volume in it, so
 /// overcommit is an opt-in.

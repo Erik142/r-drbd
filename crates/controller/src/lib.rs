@@ -9,6 +9,7 @@
 
 pub mod alloc;
 pub mod capacity;
+pub mod conditions;
 pub mod csi;
 pub mod evict;
 pub mod fence;
@@ -48,6 +49,8 @@ pub struct Config {
     /// Lease holder identity: the pod name or the hostname; `run` makes it
     /// unique per process.
     pub identity: String,
+    /// Bound of the wait for a snapshot round to start.
+    pub pending_timeout: Duration,
     /// Bound of the snapshot take round.
     pub take_timeout: Duration,
     /// Bound of the snapshot suspend round. Never above
@@ -79,6 +82,7 @@ impl Config {
             namespace: namespace.into(),
             csi_endpoint: csi_endpoint.into(),
             identity: identity.into(),
+            pending_timeout: snapshot::PENDING_BOUND,
             take_timeout: model::snapshot::TAKE_BOUND,
             suspend_timeout: model::snapshot::SUSPEND_BOUND,
             ready_timeout: Duration::from_secs(30),
@@ -228,6 +232,10 @@ fn watch_config(mut config: kube::Config) -> kube::Config {
 fn request_config(mut config: kube::Config) -> kube::Config {
     config.connect_timeout = Some(CONNECT_TIMEOUT);
     config.read_timeout = Some(READ_TIMEOUT);
+    // kube retries a 429, 503 or 504 for minutes, which stalls the serial
+    // pass, and turns a write that landed under a 504 into a conflict,
+    // which `Outcome` reads as never landed.
+    config.default_retry = false;
     config
 }
 
@@ -310,19 +318,17 @@ pub(crate) struct Memory {
     /// lands.
     pub(crate) pending: HashMap<String, (Option<String>, Assignment)>,
     /// Split-brain pairs latched per Volume uid (volume::drbd_conditions).
-    pub(crate) split: HashMap<String, BTreeSet<volume::Pair>>,
-    /// Volume uids whose spec.resolve has seen SplitBrain True; only those
-    /// get the field cleared once resynced.
-    pub(crate) resolving: HashSet<String>,
+    pub(crate) split: HashMap<String, BTreeSet<model::SplitPair>>,
     /// initializedAt as last written, per Volume uid, so an apply built
     /// from a store copy that lags behind that write cannot drop it.
-    pub(crate) initialized: HashMap<String, k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
+    pub(crate) initialized: HashMap<String, Time>,
     /// Per Volume uid: the EvictionBlocked text last sent as an Event, so a
     /// block that lasts emits one Event per reason, not one per pass.
     pub(crate) evict_blocked: HashMap<String, String>,
-    /// Per Volume uid: every node seen in spec.evict. None of them gets a
+    /// Per Volume uid: every node seen in spec.evict, and whether it has been
+    /// cordoned since (volume::evict::note_evicted). None of them gets a
     /// restored tiebreaker, as none gets a moved one; lost with the leader.
-    pub(crate) evicted: HashMap<String, BTreeSet<String>>,
+    pub(crate) evicted: HashMap<String, BTreeMap<String, bool>>,
     /// Per Volume uid: the kind of the status apply failure last sent as
     /// an Event; cleared once an apply succeeds.
     pub(crate) status_failed: HashMap<String, String>,
@@ -362,37 +368,39 @@ impl Memory {
         pending.or(v.spec.assignment.as_ref())
     }
 
+    /// A write of unknown outcome the store has not moved past.
+    pub(crate) fn pending(&self, v: &model::Volume) -> Option<&Assignment> {
+        self.pending
+            .get(v.metadata.uid.as_deref()?)
+            .filter(|(rv, _)| *rv == v.metadata.resource_version)
+            .map(|(_, a)| a)
+    }
+
+    /// initializedAt as this process last wrote it.
+    pub(crate) fn initialized_at(&self, v: &model::Volume) -> Option<&Time> {
+        self.initialized.get(v.metadata.uid.as_deref()?)
+    }
+
     /// Minors and ports held by stored, written and pending assignments.
     pub(crate) fn used(&self, volumes: &[std::sync::Arc<model::Volume>]) -> alloc::Used {
         let mut used =
             alloc::Used::from_assignments(volumes.iter().filter_map(|v| self.assignment(v)));
         for v in volumes {
-            let pending = v
-                .metadata
-                .uid
-                .as_deref()
-                .and_then(|uid| self.pending.get(uid))
-                .filter(|(rv, _)| *rv == v.metadata.resource_version);
-            if let Some((_, a)) = pending {
+            if let Some(a) = self.pending(v) {
                 used.add(a);
             }
         }
         used
     }
 
-    /// Latched split pairs; after a restart, the ones the SplitBrain
-    /// condition still names.
-    pub(crate) fn latched(&self, v: &model::Volume) -> BTreeSet<volume::Pair> {
+    /// Latched split pairs; after a restart, the ones the status names.
+    pub(crate) fn latched(&self, v: &model::Volume) -> BTreeSet<model::SplitPair> {
         if let Some(p) = v.metadata.uid.as_deref().and_then(|u| self.split.get(u)) {
             return p.clone();
         }
         v.status
             .as_ref()
-            .and_then(|s| {
-                model::condition::get(&s.conditions, model::condition::types::SPLIT_BRAIN)
-            })
-            .filter(|c| c.status == model::condition::TRUE)
-            .map_or_default(|c| volume::pairs_from_message(&c.message))
+            .map_or_default(|s| s.split_pairs.iter().cloned().collect())
     }
 
     pub(crate) fn set_probe_wait(&mut self, v: &model::Volume, waiting: bool) {
@@ -428,7 +436,7 @@ impl Memory {
         seen.clone()
     }
 
-    pub(crate) fn latch(&mut self, v: &model::Volume, pairs: BTreeSet<volume::Pair>) {
+    pub(crate) fn latch(&mut self, v: &model::Volume, pairs: BTreeSet<model::SplitPair>) {
         if let Some(uid) = v.metadata.uid.clone() {
             self.split.insert(uid, pairs);
         }
@@ -506,7 +514,6 @@ async fn pass(ctx: &Ctx<'_>, memory: &mut Memory) -> Option<Duration> {
     memory.assigned.retain(|uid, (rv, _)| current(uid, rv));
     memory.pending.retain(|uid, (rv, _)| current(uid, rv));
     memory.split.retain(|uid, _| seen.contains_key(uid));
-    memory.resolving.retain(|uid| seen.contains_key(uid));
     memory.initialized.retain(|uid, _| seen.contains_key(uid));
     memory.evict_blocked.retain(|uid, _| seen.contains_key(uid));
     memory.evicted.retain(|uid, _| seen.contains_key(uid));
@@ -935,6 +942,7 @@ mod tests {
         let request = request_config(base.clone());
         assert_eq!(request.connect_timeout, Some(CONNECT_TIMEOUT));
         assert_eq!(request.read_timeout, Some(READ_TIMEOUT));
+        assert!(!request.default_retry, "the timeouts bound one attempt");
         let watch = watch_config(base);
         assert_eq!(watch.connect_timeout, Some(CONNECT_TIMEOUT));
         assert_eq!(watch.read_timeout, Some(WATCH_READ_TIMEOUT));

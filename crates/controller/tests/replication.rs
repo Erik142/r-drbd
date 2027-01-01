@@ -13,7 +13,7 @@ use ::csi::v1::{
     ControllerPublishVolumeRequest, ControllerUnpublishVolumeRequest, VolumeCapability,
 };
 use csi::tonic::{self, Code, Request};
-use k8s_openapi::api::core::v1::Event;
+use k8s_openapi::api::core::v1::{Event, Node};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
 use kube::{Api, Client};
 use model::condition::{self, types};
@@ -21,30 +21,13 @@ use model::{ReplicaStatus, Role, SnapshotPhase, Volume, VolumePhase};
 use serde_json::json;
 
 use support::{
-    Env, FakeAgent, GIB, Running, create_snapshot, create_volume, get_volume, node, phase_of, pool,
-    ready_reason, snapshot_where, volume_spec, volume_where,
+    FakeAgent, GIB, create_snapshot, create_volume, delete_volume, events_of, get_volume, node,
+    phase_of, pool, ready_reason, setup, snapshot_where, volume_spec, volume_where,
 };
-
-async fn setup(assets: &std::path::Path) -> (Env, Client, controller::Config, Running) {
-    setup_with(assets, |_| {}).await
-}
 
 /// Agent Leases stale after this in the Lease tests; the heartbeat renews
 /// every second.
 const SHORT_STALE: Duration = Duration::from_secs(5);
-
-async fn setup_with(
-    assets: &std::path::Path,
-    tweak: impl FnOnce(&mut controller::Config),
-) -> (Env, Client, controller::Config, Running) {
-    support::init_tracing();
-    let env = Env::start(assets).await;
-    let client = env.client().await;
-    let mut cfg = support::config(&env, "ctl");
-    tweak(&mut cfg);
-    let running = support::spawn(env.clients().await, cfg.clone());
-    (env, client, cfg, running)
-}
 
 /// n1 and n2 hold pools, n3 has none (the tiebreaker), n4 is a client.
 async fn cluster(client: &Client) {
@@ -101,7 +84,7 @@ fn mount() -> VolumeCapability {
 #[allow(clippy::too_many_lines)]
 async fn publish_appends_diskless_and_unpublish_removes() {
     let assets = require_envtest!();
-    let (_env, client, cfg, _ctl) = setup(&assets).await;
+    let (_env, client, cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2", "n3", "n4"]
         .iter()
@@ -113,14 +96,7 @@ async fn publish_appends_diskless_and_unpublish_removes() {
     let minor = v.spec.assignment.as_ref().unwrap().minor.unwrap();
     let diskful_before: Vec<_> = v.spec.assignment.as_ref().unwrap().replicas.clone();
 
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
     let publish = |node: &str| ControllerPublishVolumeRequest {
         volume_id: "rep".into(),
         node_id: node.into(),
@@ -240,7 +216,7 @@ async fn publish_appends_diskless_and_unpublish_removes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_pin_places_one_of_the_replicas() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // Equal pools: without the pin n1 would come first.
     let mut spec = volume_spec(GIB, 2, "fast");
@@ -266,7 +242,7 @@ async fn node_pin_places_one_of_the_replicas() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_volumes_attach_to_one_node_in_one_pass() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2", "n3", "n4"]
         .iter()
@@ -296,7 +272,7 @@ async fn two_volumes_attach_to_one_node_in_one_pass() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_replicated_with_tiebreaker_node_gone() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2"]
         .iter()
@@ -322,7 +298,7 @@ async fn delete_replicated_with_tiebreaker_node_gone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assignment_converges_to_attachments() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2", "n3", "n4"]
         .iter()
@@ -368,7 +344,7 @@ fn healthy(node: &str, peers: &[&str], generation: Option<i64>) -> ReplicaStatus
 #[allow(clippy::too_many_lines)]
 async fn split_brain_quorum_and_resolve() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let [a1, a2, a3] = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
@@ -455,7 +431,8 @@ async fn split_brain_quorum_and_resolve() {
         "n1"
     );
 
-    // n2 discarded its data and resyncs from n1: the resolve is done.
+    // n2 discarded its data and resyncs from n1. Nothing is split any more,
+    // so the resolve goes, whatever n3's agent does.
     let g = v.metadata.generation;
     a1.report("rep", healthy("n1", &["n2"], g)).await;
     let mut s2 = healthy("n2", &["n1"], g);
@@ -473,7 +450,7 @@ async fn split_brain_quorum_and_resolve() {
             .items
             .iter()
             .any(|e| {
-                e.reason.as_deref() == Some("SplitBrainResolved")
+                e.reason.as_deref() == Some("ResolveCleared")
                     && e.involved_object.name.as_deref() == Some("rep")
             })
             .then_some(())
@@ -485,34 +462,12 @@ async fn split_brain_quorum_and_resolve() {
     .await;
     assert_eq!(phase_of(&v), VolumePhase::Degraded);
 
-    // A resolve without a split brain is shown, not acted on or cleared.
+    // One set on a healthy volume would discard data in the next split.
     let g = v.metadata.generation;
     a2.report("rep", healthy("n2", &["n1"], g)).await;
     volume_where(&client, "rep", |v| phase_of(v) == VolumePhase::Ready).await;
     patch_spec(&client, "rep", json!({ "resolve": { "survivor": "n2" } })).await;
-    let v = volume_where(&client, "rep", |v| {
-        ready_reason(v).as_deref() == Some("ResolveWithoutSplitBrain")
-    })
-    .await;
-    assert!(
-        cond(&v, "Ready")
-            .unwrap()
-            .message
-            .contains("remove spec.resolve")
-    );
-    let g = v.metadata.generation;
-    a1.report("rep", healthy("n1", &["n2"], g)).await;
-    a2.report("rep", healthy("n2", &["n1"], g)).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(
-        get_volume(&client, "rep")
-            .await
-            .unwrap()
-            .spec
-            .resolve
-            .is_some()
-    );
-    patch_spec(&client, "rep", json!({ "resolve": null })).await;
+    volume_where(&client, "rep", |v| v.spec.resolve.is_none()).await;
     volume_where(&client, "rep", |v| {
         ready_reason(v).as_deref() == Some("AllReplicasUpToDate")
     })
@@ -522,7 +477,7 @@ async fn split_brain_quorum_and_resolve() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_primary_entry_is_not_the_primary() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     let [a1, a2, a3] = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
@@ -578,7 +533,7 @@ async fn stale_primary_entry_is_not_the_primary() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_lease_marks_node_unreachable() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2", "n3"]
         .iter()
@@ -626,7 +581,7 @@ async fn stale_lease_marks_node_unreachable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn placement_skips_nodes_without_a_live_agent() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // Ready Nodes whose agent never renewed: neither a pool nor the
     // tiebreaker may land there.
@@ -649,7 +604,7 @@ async fn placement_skips_nodes_without_a_live_agent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deletion_with_gone_or_stale_nodes() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     let a1 = FakeAgent::new(&client, "n1");
     let a2 = FakeAgent::new(&client, "n2");
@@ -695,7 +650,7 @@ async fn deletion_with_gone_or_stale_nodes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replicated_restore_from_acks() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // No agent runs on n4: it is no tiebreaker candidate.
     support::delete_agent_lease(&client, "n4").await;
@@ -774,7 +729,7 @@ async fn replicated_restore_from_acks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_outlives_an_uninitialized_restore() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // No agent runs on n4: it is no tiebreaker candidate.
     support::delete_agent_lease(&client, "n4").await;
@@ -837,7 +792,7 @@ async fn snapshot_outlives_an_uninitialized_restore() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn larger_restore_is_ready_only_at_the_full_size() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // No agent runs on n4: it is no tiebreaker candidate.
     support::delete_agent_lease(&client, "n4").await;
@@ -918,7 +873,7 @@ async fn larger_restore_is_ready_only_at_the_full_size() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initialized_at_is_set_once_and_kept() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let [a1, a2, a3] = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
@@ -1011,7 +966,7 @@ async fn snap_in(client: &Client, name: &str, phase: SnapshotPhase) -> model::Sn
 async fn snapshot_suspend_bound_and_mid_round_attach() {
     let assets = require_envtest!();
     let (_env, client, _cfg, _ctl) =
-        setup_with(&assets, |c| c.suspend_timeout = Duration::from_secs(3)).await;
+        setup(&assets, |c| c.suspend_timeout = Duration::from_secs(3)).await;
     cluster(&client).await;
     let agents = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     ready_rep(&client, &agents).await;
@@ -1082,7 +1037,7 @@ async fn held_with(client: &Client, name: &str, needle: &str) -> model::Snapshot
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_round_holds_the_next_one() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| {
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| {
         c.suspend_timeout = Duration::from_secs(3);
         c.round_backoff = Duration::from_secs(3);
     })
@@ -1145,7 +1100,7 @@ async fn a_failed_round_holds_the_next_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_round_waits_for_every_agent() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     let agents = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     let a4 = FakeAgent::new(&client, "n4");
@@ -1190,24 +1145,78 @@ async fn snapshot_round_waits_for_every_agent() {
     snap_in(&client, "s1", SnapshotPhase::Ready).await;
 }
 
-async fn events_of(client: &Client, volume: &str, reason: &str) -> Vec<Event> {
-    Api::<Event>::namespaced(client.clone(), "default")
-        .list(&ListParams::default())
-        .await
-        .expect("list events")
-        .items
-        .into_iter()
-        .filter(|e| {
-            e.reason.as_deref() == Some(reason) && e.involved_object.name.as_deref() == Some(volume)
+/// n1 left the volume in one of three ways, and may still have its LV.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_waits_for_the_copy_of_a_node_that_left() {
+    let assets = require_envtest!();
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
+    for n in ["n1", "n2"] {
+        node(&client, n, true).await;
+    }
+    pool(&client, "p2", "n2", "fast", 100 * GIB).await;
+    let left = FakeAgent::new(&client, "n1");
+    let agent = FakeAgent::new(&client, "n2");
+    let held = async |name: &str| {
+        delete_volume(&client, name).await;
+        volume_where(&client, name, |v| phase_of(v) == VolumePhase::Deleting).await;
+        agent.gone(name).await;
+        volume_where(&client, name, |v| {
+            cond(v, types::READY)
+                .is_some_and(|c| c.message == "waiting for n1 to remove the replica")
         })
-        .collect()
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(get_volume(&client, name).await.is_some());
+    };
+    let released = async |name: &str| {
+        support::eventually(Duration::from_secs(20), || async {
+            get_volume(&client, name).await.is_none().then_some(())
+        })
+        .await;
+    };
+    for name in ["recorded", "leaving", "node-gone", "diskless"] {
+        create_volume(&client, name, volume_spec(GIB, 1, "fast")).await;
+        volume_where(&client, name, |v| v.spec.assignment.is_some()).await;
+        agent.ready(name).await;
+        volume_where(&client, name, |v| phase_of(v) == VolumePhase::Ready).await;
+    }
+    let entry = |allocated_bytes| model::ReplicaStatus {
+        node: "n1".into(),
+        allocated_bytes,
+        ..model::ReplicaStatus::default()
+    };
+
+    left.old_copy("recorded", &["p1"]).await;
+    held("recorded").await;
+    left.old_copy("recorded", &[]).await;
+    released("recorded").await;
+
+    left.report("leaving", entry(Some(GIB))).await;
+    held("leaving").await;
+    left.forget("leaving").await;
+    released("leaving").await;
+
+    // It never had an LV: nothing to wait for.
+    left.report("diskless", entry(None)).await;
+    delete_volume(&client, "diskless").await;
+    volume_where(&client, "diskless", |v| {
+        phase_of(v) == VolumePhase::Deleting
+    })
+    .await;
+    agent.gone("diskless").await;
+    released("diskless").await;
+
+    left.old_copy("node-gone", &["p1"]).await;
+    held("node-gone").await;
+    support::delete_node(&client, "n1").await;
+    released("node-gone").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn evict_stale_diskful_to_a_fourth_node() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     pool(&client, "p4", "n4", "fast", 100 * GIB).await;
     let mut agents: BTreeMap<&str, _> = ["n1", "n2", "n3", "n4"]
@@ -1292,7 +1301,7 @@ async fn evict_stale_diskful_to_a_fourth_node() {
 #[allow(clippy::too_many_lines)]
 async fn evict_blocked_then_tiebreaker_takes_over() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     for n in ["n1", "n2", "n3"] {
         node(&client, n, true).await;
     }
@@ -1356,7 +1365,8 @@ async fn evict_blocked_then_tiebreaker_takes_over() {
 
     // n1 catches up. Only the tiebreaker's node has a pool left: the
     // tiebreaker becomes diskful with its node id and port, and no node
-    // remains for a new tiebreaker.
+    // remains for a new tiebreaker while n2 is cordoned.
+    set_cordoned(&client, "n2", true).await;
     agents.insert("n1", a1.spawn_auto());
     let v = volume_where(&client, "rep", |v| role_of(v, "n2").is_none()).await;
     let a = v.spec.assignment.as_ref().unwrap();
@@ -1381,6 +1391,132 @@ async fn evict_blocked_then_tiebreaker_takes_over() {
         ev[0].message.as_deref(),
         Some("replica of rep moved from n2 to n3")
     );
+    volume_where(&client, "rep", |v| {
+        cond(v, types::READY).is_some_and(|c| c.message.contains("no tiebreaker"))
+    })
+    .await;
+
+    // A node is free again: the tiebreaker comes back.
+    set_cordoned(&client, "n2", false).await;
+    let v = volume_where(&client, "rep", |v| {
+        role_of(v, "n2") == Some(Role::Tiebreaker)
+            && phase_of(v) == VolumePhase::Ready
+            && cond(v, types::READY).is_some_and(|c| c.message.is_empty())
+    })
+    .await;
+    assert_eq!(role_of(&v, "n1"), Some(Role::Diskful));
+    assert_eq!(role_of(&v, "n3"), Some(Role::Diskful));
+    let ev = events_of(&client, "rep", "TiebreakerAdded").await;
+    assert_eq!(ev.len(), 1);
+}
+
+async fn set_cordoned(client: &Client, name: &str, cordoned: bool) {
+    Api::<Node>::all(client.clone())
+        .patch(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({ "spec": { "unschedulable": cordoned } })),
+        )
+        .await
+        .expect("cordon");
+}
+
+async fn set_address(client: &Client, name: &str, ip: &str) {
+    Api::<Node>::all(client.clone())
+        .patch_status(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({ "status": { "addresses": [
+                { "type": "Hostname", "address": name },
+                { "type": "InternalIP", "address": ip },
+            ] } })),
+        )
+        .await
+        .expect("node address");
+}
+
+fn addresses_of(v: &Volume) -> BTreeMap<&str, &str> {
+    v.spec.assignment.as_ref().map_or_default(|a| {
+        a.replicas
+            .iter()
+            .filter_map(|r| Some((r.node.as_str(), r.address.as_deref()?)))
+            .collect()
+    })
+}
+
+/// Only the chosen side of a split takes writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_volume_attaches_to_its_survivor_only() {
+    let assets = require_envtest!();
+    let (_env, client, cfg, _ctl) = setup(&assets, |_| {}).await;
+    cluster(&client).await;
+    let [a1, a2] = ["n1", "n2"].map(|n| FakeAgent::new(&client, n));
+    create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
+    let v = volume_where(&client, "rep", |v| v.spec.assignment.is_some()).await;
+    // Ahead of every later edit: the agents count as having applied them.
+    let g = v.metadata.generation.map(|g| g + 10);
+    for (agent, node, peer) in [(&a1, "n1", "n2"), (&a2, "n2", "n1")] {
+        let mut e = healthy(node, &[], g);
+        e.peers.insert(peer.into(), "StandAlone".into());
+        agent.report("rep", e).await;
+    }
+    volume_where(&client, "rep", |v| cond_is(v, types::SPLIT_BRAIN, "True")).await;
+
+    let (svc, _) = support::csi_service(&client, cfg).await;
+    let publish = async |node: &str| {
+        svc.controller_publish_volume(Request::new(ControllerPublishVolumeRequest {
+            volume_id: "rep".into(),
+            node_id: node.into(),
+            volume_capability: Some(mount()),
+            ..ControllerPublishVolumeRequest::default()
+        }))
+        .await
+    };
+    let e = publish("n1").await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        e.message(),
+        "volume rep: split brain between n1 and n2; set spec.resolve.survivor"
+    );
+    patch_spec(&client, "rep", json!({ "resolve": { "survivor": "n1" } })).await;
+    let e = publish("n2").await.unwrap_err();
+    assert_eq!(
+        e.message(),
+        "volume rep: split brain being resolved toward n1"
+    );
+    publish("n1").await.expect("the survivor");
+}
+
+/// The peers of a dead node still need its address in their DRBD
+/// configuration once its Node is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_addresses_outlive_their_node() {
+    let assets = require_envtest!();
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
+    for (n, ip) in [("n1", "10.0.0.1"), ("n2", "10.0.0.2"), ("n3", "10.0.0.3")] {
+        node(&client, n, true).await;
+        set_address(&client, n, ip).await;
+    }
+    pool(&client, "p1", "n1", "fast", 100 * GIB).await;
+    pool(&client, "p2", "n2", "fast", 100 * GIB).await;
+    create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
+    volume_where(&client, "rep", |v| {
+        addresses_of(v)
+            == BTreeMap::from([("n1", "10.0.0.1"), ("n2", "10.0.0.2"), ("n3", "10.0.0.3")])
+    })
+    .await;
+
+    Api::<Node>::all(client.clone())
+        .delete("n2", &DeleteParams::default())
+        .await
+        .expect("delete node");
+    // A later write proves the passes saw the Node go.
+    set_address(&client, "n1", "10.0.0.9").await;
+    volume_where(&client, "rep", |v| {
+        addresses_of(v)
+            == BTreeMap::from([("n1", "10.0.0.9"), ("n2", "10.0.0.2"), ("n3", "10.0.0.3")])
+    })
+    .await;
 }
 
 /// Waits for an EvictionBlocked Event with exactly `message`.
@@ -1398,7 +1534,7 @@ async fn blocked_event(client: &Client, message: &str) -> Event {
 #[allow(clippy::too_many_lines)]
 async fn evict_keeps_running_workloads() {
     let assets = require_envtest!();
-    let (_env, client, cfg, _ctl) = setup(&assets).await;
+    let (_env, client, cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     pool(&client, "p4", "n4", "fast", 100 * GIB).await;
     let _agents: Vec<_> = ["n1", "n2", "n3", "n4"]
@@ -1428,14 +1564,7 @@ async fn evict_keeps_running_workloads() {
 
     // A repeat publish of the attached n4 stays idempotent;
     // a node being evicted and not attached is refused before any edit.
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
     let publish = |node: &str| ControllerPublishVolumeRequest {
         volume_id: "rep".into(),
         node_id: node.into(),
@@ -1545,7 +1674,7 @@ async fn evict_keeps_running_workloads() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn evict_waits_for_the_snapshot_round() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     pool(&client, "p4", "n4", "fast", 100 * GIB).await;
     let agents = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
@@ -1615,7 +1744,7 @@ fn stuck(node: &str, peer: &str, result: model::ProbeResult) -> ReplicaStatus {
 async fn peer_unreachable_while_provisioning() {
     let assets = require_envtest!();
     let (_env, client, _cfg, _ctl) =
-        setup_with(&assets, |c| c.peer_clear_grace = Duration::from_secs(10)).await;
+        setup(&assets, |c| c.peer_clear_grace = Duration::from_secs(10)).await;
     cluster(&client).await;
     let [a1, a2, a3] = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
@@ -1717,7 +1846,7 @@ async fn peer_unreachable_while_provisioning() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_delete_skips_a_gone_holder() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let auto: Vec<_> = ["n1", "n2", "n3"]
         .iter()
@@ -1771,7 +1900,7 @@ async fn taints_of(client: &Client, node: &str) -> Vec<String> {
 async fn a_dead_writer_node_is_fenced_once_its_volume_is_safe() {
     const OUT: &str = "node.kubernetes.io/out-of-service";
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| {
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| {
         c.lease_stale = SHORT_STALE;
         c.auto_fence = true;
         c.fence_grace = Duration::from_secs(2);
@@ -1851,7 +1980,7 @@ async fn a_dead_writer_node_is_fenced_once_its_volume_is_safe() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fencing_is_off_unless_asked_for() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| {
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| {
         c.lease_stale = SHORT_STALE;
         c.fence_grace = Duration::from_secs(1);
     })

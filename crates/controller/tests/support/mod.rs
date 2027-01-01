@@ -11,7 +11,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::{Namespace, Node};
+use k8s_openapi::api::core::v1::{Event, Namespace, Node};
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use kube::api::{DeleteParams, ListParams, ObjectMeta, Patch, PatchParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
@@ -418,6 +418,48 @@ pub fn config(env: &Env, identity: &str) -> controller::Config {
     cfg
 }
 
+/// An API server with the controller running on it; `tweak` changes its
+/// config first.
+pub async fn setup(
+    assets: &Path,
+    tweak: impl FnOnce(&mut controller::Config),
+) -> (Env, Client, controller::Config, Running) {
+    init_tracing();
+    let env = Env::start(assets).await;
+    let client = env.client().await;
+    let mut cfg = config(&env, "ctl");
+    tweak(&mut cfg);
+    let running = spawn(env.clients().await, cfg.clone());
+    (env, client, cfg, running)
+}
+
+/// The CSI controller service on watched stores of its own.
+pub async fn csi_service(
+    client: &Client,
+    cfg: controller::Config,
+) -> (controller::csi::Csi, controller::store::Stores) {
+    let (stores, watchers) =
+        controller::store::start(client.clone(), NAMESPACE, controller::store::LEASE_STALE);
+    tokio::spawn(watchers);
+    stores.wait_ready().await.unwrap();
+    let svc = controller::csi::Csi::new(client.clone(), stores.clone(), cfg);
+    (svc, stores)
+}
+
+/// The Events with `reason` on the object `name`.
+pub async fn events_of(client: &Client, name: &str, reason: &str) -> Vec<Event> {
+    Api::<Event>::namespaced(client.clone(), "default")
+        .list(&ListParams::default())
+        .await
+        .expect("list events")
+        .items
+        .into_iter()
+        .filter(|e| {
+            e.reason.as_deref() == Some(reason) && e.involved_object.name.as_deref() == Some(name)
+        })
+        .collect()
+}
+
 pub fn spawn(clients: controller::Clients, cfg: controller::Config) -> Running {
     Running(tokio::spawn(controller::run_with_clients(cfg, clients)))
 }
@@ -641,6 +683,13 @@ pub fn volume_spec(size: u64, replicas: u32, tier: &str) -> VolumeSpec {
         resolve: None,
         assignment: None,
     }
+}
+
+pub async fn delete_volume(client: &Client, name: &str) {
+    Api::<Volume>::all(client.clone())
+        .delete(name, &DeleteParams::default())
+        .await
+        .expect("delete volume");
 }
 
 pub async fn create_volume(client: &Client, name: &str, spec: VolumeSpec) {
@@ -947,6 +996,28 @@ impl FakeAgent {
             )
             .await
             .expect("agent status");
+    }
+
+    /// The Pools here that keep an old copy, under its own field manager.
+    pub async fn old_copy(&self, volume: &str, pools: &[&str]) {
+        let copies: Vec<_> = (!pools.is_empty())
+            .then(|| json!({ "node": self.node, "pools": pools }))
+            .into_iter()
+            .collect();
+        let status = json!({
+            "apiVersion": "r-drbd.io/v1alpha1",
+            "kind": "Volume",
+            "metadata": { "name": volume },
+            "status": { "oldCopies": copies },
+        });
+        Api::<Volume>::all(self.client.clone())
+            .patch_status(
+                volume,
+                &PatchParams::apply(&model::keys::old_copy_field_manager(&self.node)).force(),
+                &Patch::Apply(&status),
+            )
+            .await
+            .expect("old copies");
     }
 
     pub async fn ready(&self, volume: &str) {

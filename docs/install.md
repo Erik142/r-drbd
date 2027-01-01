@@ -72,6 +72,7 @@ The agent reports the versions as Node annotations:
 Host paths it writes:
 
 - `/var/lib/r-drbd/<volume>.res`: DRBD resource files.
+  One whose Volume was deleted while the node was away becomes `<volume>.res.orphan`; nothing reads it, remove it when you like.
 - `/etc/drbd.d/r-drbd.res`: the include for that directory.
 - `/var/lib/drbd`, `/run/drbd`: drbd-utils state and locks, shared with any host drbd-utils.
 - `/var/lib/kubelet/plugins/r-drbd.io/`: the CSI socket.
@@ -84,7 +85,7 @@ Install the CRDs, the controller, the agent, RBAC, the CSIDriver and default Sto
     kubectl apply -k deploy/base
 
 Everything runs in namespace `r-drbd-system`.
-The base pins one build (a `sha-` tag, `imagePullPolicy: IfNotPresent`) for the controller and every agent; use it for anything that holds data.
+The base pins one build (a release or `sha-` tag, `imagePullPolicy: IfNotPresent`) for the controller and every agent; use it for anything that holds data.
 `kubectl apply -k deploy/dev` follows `:latest` with `Always` instead, for development; see `deploy/README.md`.
 
 OpenShift and MicroShift: `deploy/base/00-namespace-rbac.yaml` already binds the privileged SCC to the agent's service account.

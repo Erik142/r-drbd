@@ -31,6 +31,8 @@ These are the guarantees.
   A snapshot LV also goes when its Snapshot Failed: a partial copy is never an image.
 - Every snapshot LV carries its Snapshot's uid in a tag from the lvcreate that made it.
   Only an LV with that tag is adopted, restored from or searched for; one with a snap tag of another uid, or one that does not parse, is never adopted or removed.
+- A snapshot LV is written once, by its own node: the source's DRBD metadata past its data is zeroed.
+  Its own metadata must place the end of the data at or past the snapshot's size, else nothing is written.
 - Before removal the agent reads the LV report and waits while the LV is open; lvremove itself refuses an LV in use.
 - That lvremove passes `--yes`: it answers LVM's prompt for an active LV, not the in-use refusal.
 - The DRBD metadata on an LV belongs to the Volume and node named in an LVM tag on that LV.
@@ -55,8 +57,9 @@ These are the guarantees.
 - A new volume skips the first sync only when all its replicas are new and connected; a replica that joins later is copied in full.
 - A replicated restore syncs unless its snapshot's copies are proven identical by content: the first replica restores its copy of the snapshot and is the source; the others are copied in full.
   The copies a snapshot keeps on each node can differ, so none is assumed equal to another; only matching digests of every copy (`copiesIdentical`) let each replica start from its own copy without a sync.
-- A restore larger than its snapshot grows after that first step; the grown area always syncs, because it holds each node's former DRBD metadata.
-  The volume is Ready, and its claim usable, only once it has its full size and every replica is in sync.
+  Such copies are also checked to hold only zeroes past the data, so a restore larger than its snapshot needs no sync either.
+- A volume that grows later always syncs the grown area, because it holds each node's former DRBD metadata.
+- A restored volume is Ready, and its claim usable, only once it has its full size and every replica is in sync.
 - Quorum is a majority: a replica that loses quorum suspends IO instead of diverging.
 - Nothing is evicted, re-placed or failed over automatically; moving a replica (`spec.evict`) or resolving a split brain (`spec.resolve`) is always your decision.
 - `spec.evict` refuses to move a replica while it could lose data; see [Operations](operations.md).

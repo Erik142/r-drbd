@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clean;
 pub mod csi;
 pub mod devices;
 pub mod digest;
@@ -47,11 +48,6 @@ pub enum ExecMode {
     /// runner keeps reaping it; shutdown waits for it.
     /// For commands a SIGKILL would leave half done (LVM with a pool suspended).
     Finish { wait: Duration },
-    /// Timeout restarts while the process or its devices show IO
-    /// (create-md, dd copies).
-    IoProgress { wait: Duration },
-    /// Detached, no timeout (clone copies).
-    Daemon,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

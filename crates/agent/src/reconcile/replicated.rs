@@ -4,6 +4,7 @@
 //! leaving, resize, teardown, snapshot suspend and resume, split-brain
 //! resolution, status from events2.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,8 +13,8 @@ use drbd_config::Features;
 use kube::ResourceExt;
 use lvm::report::Lv as LvRow;
 use model::{
-    AssignedReplica, Assignment, Pool, ReplicaStatus, Resolve, Role, Snapshot, SnapshotPhase,
-    Volume,
+    AssignedReplica, Assignment, OldCopy, Pool, ReplicaStatus, Role, Snapshot, SnapshotAck,
+    SnapshotPhase, Volume,
 };
 
 use super::{
@@ -23,7 +24,7 @@ use crate::drbd::{self, DRBD_TIMEOUT, Facts, FileInputs, Host, RealHost, ResFile
 use crate::events2::Resource;
 use crate::events2::Tracker;
 use crate::exec::{failure, run_any, run_ok};
-use crate::{ExecMode, storage};
+use crate::{ExecMode, clean, storage};
 
 const NO_DRBD: &str = "drbd-utils or the DRBD module not found on this node";
 /// The wording of drbdsetup's refusal, matched to retry.
@@ -124,6 +125,30 @@ fn holds_freeze(s: &Snapshot) -> bool {
         }
 }
 
+/// The Snapshots that keep `vol` frozen; `round` is the uid of the one the
+/// freeze was made for, None when unknown.
+fn holding<'a>(vol: &Volume, snaps: &[&'a Snapshot], round: Option<&str>) -> Vec<&'a Snapshot> {
+    snaps
+        .iter()
+        .copied()
+        .filter(|s| s.is_of(vol) && holds_freeze(s))
+        .filter(|s| round.is_none() || s.metadata.uid.as_deref() == round)
+        .collect()
+}
+
+/// The ack error of a round an exiting agent ends.
+const AGENT_STOPPED: &str = "the agent stopped mid round";
+
+/// A round that must be over before `volume` may resume: IO resumed while
+/// another node may still take its copy would make the copies differ.
+#[derive(Debug)]
+pub struct RoundToFail {
+    pub volume: String,
+    /// Each failed ack, with the resourceVersion it was decided on: a round
+    /// that moved on meanwhile must refuse it.
+    pub acks: Vec<(StatusWrite, Option<String>)>,
+}
+
 fn rebuilding(s: &Snapshot) -> bool {
     s.status_lost() || s.status.as_ref().and_then(|st| st.phase) == Some(SnapshotPhase::Discovering)
 }
@@ -167,10 +192,24 @@ struct Copy {
     lv: String,
     /// Carries the from tag of this Volume and that Snapshot.
     tagged: bool,
-    /// Has the size of the snapshot LV in the same lvs report: its metadata
-    /// sits where the source's did, so its data area holds nothing but the
-    /// snapshot's.
-    at_size: bool,
+    /// Cut from a clean snapshot LV: past the snapshot's data it holds only
+    /// zeroes, whatever its size.
+    clean: bool,
+}
+
+impl Copy {
+    fn proven(&self) -> bool {
+        self.tagged && self.clean
+    }
+}
+
+/// The floor of an empty replica's LV: DRBD takes the smallest replica's
+/// size, and the image's data may end past the size asked for.
+fn smallest_copy(source: Option<&Snapshot>) -> u64 {
+    source
+        .and_then(|s| s.status.as_ref())
+        .and_then(|st| st.acks.iter().filter_map(|a| a.lv_bytes).min())
+        .unwrap_or_default()
 }
 
 fn snapshot_lv_name(snap: &Snapshot) -> String {
@@ -284,24 +323,46 @@ fn unready_peers<'a>(
         .collect()
 }
 
+/// The nodes this one is split from, as the controller latched them.
+fn split_peers<'a>(vol: &'a Volume, node: &str) -> Vec<&'a str> {
+    vol.status.as_ref().map_or_default(|st| {
+        st.split_pairs
+            .iter()
+            .filter_map(|p| p.peer_of(node))
+            .collect()
+    })
+}
+
+/// This node and `peer` both took over the survivor's data, so they connect
+/// to each other without a sync.
+fn both_follow(s: &Step<'_>, r: &Resource, peer: &str, survivor: &str) -> bool {
+    let mine = r
+        .connections
+        .get(survivor)
+        .is_some_and(|c| c.state == "Connected")
+        && r.devices
+            .get(&VOLUME)
+            .is_some_and(|d| d.disk.as_deref() == Some("UpToDate"));
+    let entries = s
+        .vol
+        .status
+        .as_ref()
+        .map_or_default(|st| st.replicas.as_slice());
+    mine && entries.iter().any(|e| {
+        e.node == peer
+            && e.disk_state.as_deref() == Some("UpToDate")
+            && e.peers.get(survivor).map(String::as_str) == Some("Connected")
+    })
+}
+
 /// Why this pass must not adjust, if anything.
 fn adjust_blocker(s: &Step<'_>, snapshots: &[Arc<Snapshot>], resolved: bool) -> Option<String> {
     let r = s.res?;
-    // The controller's latched condition outlives an agent restart, which
-    // loses the split-brain helper call.
-    let latched = s.vol.status.as_ref().is_some_and(|st| {
-        model::condition::is_true(&st.conditions, model::condition::types::SPLIT_BRAIN)
-    });
-    let diskful_peer = |p: &str| {
-        s.a.replicas
-            .iter()
-            .any(|x| x.node == p && x.role == Role::Diskful)
-    };
-    if let Some((peer, _)) = r
-        .connections
-        .iter()
-        .find(|(p, c)| c.state == "StandAlone" && (c.split_brain || (latched && diskful_peer(p))))
-    {
+    if let Some(peer) = split_peers(s.vol, &s.mine.node).into_iter().find(|p| {
+        r.connections
+            .get(*p)
+            .is_some_and(|c| c.state == "StandAlone")
+    }) {
         // A reconnect would only split again; spec.resolve decides.
         return Some(format!("split brain with {peer} waits for spec.resolve"));
     }
@@ -315,6 +376,13 @@ fn adjust_blocker(s: &Step<'_>, snapshots: &[Arc<Snapshot>], resolved: bool) -> 
         return Some("split-brain resolution in progress".to_owned());
     }
     None
+}
+
+#[derive(Debug, Default)]
+struct OldCopies {
+    found: Vec<(Place, LvRow)>,
+    /// Pools that could not be searched, with why.
+    unread: BTreeMap<String, String>,
 }
 
 impl Reconciler {
@@ -409,29 +477,19 @@ impl Reconciler {
         self.init_started.remove(&name);
         self.rebuilt_seen.remove(&name);
         self.repeats.remove(&name);
+        self.unflagged.remove(&name);
         self.slots_swept.remove(&name);
         if mine.is_none() && vol.metadata.deletion_timestamp.is_none() {
             return self.drbd_depart(reads, pools, &name, &lv, res, prev).await;
         }
-        let found = match mine {
-            Some(m) if m.role == Role::Diskful => match self.place(pools, m.pool.as_deref()) {
-                Ok(p) => reads
-                    .find(&self.lvm, &p.vg, &lv, &p.thin)
-                    .await
-                    .map(|row| row.map(|r| (p, r))),
-                Err(e) => Err(e),
-            },
-            Some(_) => Ok(None),
-            None => Ok(self.find_lv(reads, pools, &lv).await),
-        };
-        let result = match found {
+        let result = match self.lvs_to_remove(reads, pools, vol, mine, &lv).await {
             Ok(found) => {
                 let local = res.is_some()
-                    || found.is_some()
+                    || !found.is_empty()
                     || self.drbd.files.exists(&name)
                     || self.drbd.files.candidate_path(&name).exists();
                 if local {
-                    self.teardown(reads, &name, res, found.as_ref()).await
+                    self.teardown(reads, &name, res, &found).await
                 } else {
                     Ok(())
                 }
@@ -462,9 +520,153 @@ impl Reconciler {
         }
     }
 
+    /// Every LV of a deleted Volume here: the replica's and old copies.
+    /// An unreadable Pool holds the delete only where one was recorded.
+    async fn lvs_to_remove(
+        &self,
+        reads: &mut Reads,
+        pools: &[&Pool],
+        vol: &Volume,
+        mine: Option<&AssignedReplica>,
+        lv: &str,
+    ) -> Result<Vec<(Place, LvRow)>, String> {
+        let mut found = Vec::new();
+        if let Some(m) = mine.filter(|m| m.role == Role::Diskful) {
+            let p = self.place(pools, m.pool.as_deref())?;
+            let row = reads.find(&self.lvm, &p.vg, lv, &p.thin).await?;
+            found.extend(row.map(|r| (p, r)));
+        }
+        let old = self.old_copies(reads, pools, mine, lv).await;
+        if let Some((pool, why)) = vol
+            .old_copy_pools(&self.node)
+            .iter()
+            .find_map(|p| old.unread.get_key_value(p))
+        {
+            return Err(format!("old copy in pool {pool} not removed: {why}"));
+        }
+        found.extend(old.found);
+        Ok(found)
+    }
+
+    /// LVs of that name in this node's Pools, but for the replica's own.
+    async fn old_copies(
+        &self,
+        reads: &mut Reads,
+        pools: &[&Pool],
+        mine: Option<&AssignedReplica>,
+        lv: &str,
+    ) -> OldCopies {
+        let own = mine
+            .filter(|m| m.role == Role::Diskful)
+            .and_then(|m| m.pool.as_deref());
+        let mut old = OldCopies {
+            unread: self
+                .unready_pools
+                .iter()
+                .filter(|(p, _)| Some(p.as_str()) != own)
+                .map(|(p, why)| (p.clone(), why.clone()))
+                .collect(),
+            ..OldCopies::default()
+        };
+        // By VG: two Pools can name the same one, and then the same LV.
+        let mut vgs: Vec<&str> = pools
+            .iter()
+            .filter(|p| Some(p.name_any().as_str()) == own)
+            .map(|p| p.spec.vg.as_str())
+            .collect();
+        for p in pools {
+            let place = Place {
+                pool: p.name_any(),
+                vg: p.spec.vg.clone(),
+                thin: p.spec.thin_pool.clone(),
+            };
+            if vgs.contains(&p.spec.vg.as_str()) {
+                continue;
+            }
+            match reads.find(&self.lvm, &place.vg, lv, &place.thin).await {
+                Ok(Some(row)) => {
+                    vgs.push(&p.spec.vg);
+                    old.found.push((place, row));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    old.unread.insert(place.pool, e);
+                }
+            }
+        }
+        old
+    }
+
+    /// Keeps status.oldCopies true, also for copies someone removed by hand
+    /// and those left before the field existed.
+    pub(super) async fn old_copies_write(
+        &self,
+        reads: &mut Reads,
+        pools: &[&Pool],
+        vol: &Volume,
+    ) -> Option<StatusWrite> {
+        if vol.spec.replicas < 2 {
+            return None;
+        }
+        vol.spec.assignment.as_ref()?;
+        let name = vol.name_any();
+        let lv = lvm::names::volume_lv(&name);
+        let recorded = vol.old_copy_pools(&self.node);
+        let old = self
+            .old_copies(reads, pools, self.my_replica(vol), &lv)
+            .await;
+        let mut now: Vec<String> = old.found.into_iter().map(|(p, _)| p.pool).collect();
+        now.extend(
+            recorded
+                .iter()
+                .filter(|p| old.unread.contains_key(*p))
+                .cloned(),
+        );
+        now.sort();
+        now.dedup();
+        (now != recorded).then(|| StatusWrite::OldCopies {
+            name,
+            copy: OldCopy {
+                node: self.node.clone(),
+                pools: now,
+            },
+        })
+    }
+
+    /// The resource file of a Volume deleted while this node was away still
+    /// claims a minor and ports the controller has given to others, and
+    /// drbdadm then refuses theirs. Kept under another name: with an API
+    /// server restored from an old backup, a missing Volume proves little.
+    pub(super) fn set_aside_orphan_files(&self, vols: &[&Volume]) {
+        let owned = crate::shutdown::owned(self.drbd.files.dir());
+        let orphans = owned
+            .iter()
+            .filter(|res| !vols.iter().any(|v| v.name_any() == **res));
+        for res in orphans {
+            let down = self
+                .drbd
+                .tracker
+                .lock()
+                .is_ok_and(|t| t.is_available() && t.resource(res).is_none());
+            if !down {
+                continue;
+            }
+            match self.drbd.files.set_aside(res) {
+                Ok(to) => tracing::warn!(
+                    volume = res,
+                    file = %to.display(),
+                    "no such Volume: its resource file is set aside"
+                ),
+                Err(e) => {
+                    tracing::warn!(volume = res, error = e, "stale resource file stays");
+                }
+            }
+        }
+    }
+
     /// This node left the assignment of a live Volume. An entry can vanish by
     /// an edit or a bug, so the data stays: DRBD down, files removed, entry
-    /// dropped, the LV left alone as an orphan without its ownership tag.
+    /// dropped, the LV left alone as an orphan marked stale.
     async fn drbd_depart(
         &mut self,
         reads: &mut Reads,
@@ -475,7 +677,7 @@ impl Reconciler {
         prev: Option<ReplicaStatus>,
     ) -> Option<StatusWrite> {
         let mut result = self.depart(name, res).await;
-        if let Some((place, _)) = self.find_lv(reads, pools, lv).await {
+        for (place, _) in self.old_copies(reads, pools, None, lv).await.found {
             let key = format!("{}/{lv}", place.vg);
             if self.orphans_logged.insert(key.clone()) {
                 tracing::warn!(
@@ -484,9 +686,8 @@ impl Reconciler {
                     "node left the assignment: LV kept as an orphan"
                 );
             }
-            // Placed here again, the copy is stale and must not pass as ours.
             if result.is_ok() {
-                result = self.drop_md_tags(reads, &place, lv).await;
+                result = self.mark_stale(reads, &place, lv).await;
             }
         }
         match result {
@@ -505,17 +706,40 @@ impl Reconciler {
         }
     }
 
-    async fn drop_md_tags(&self, reads: &mut Reads, place: &Place, lv: &str) -> Result<(), String> {
+    /// A node that was away while it lost its replica never departed: its
+    /// old metadata would pass as current with its old node id.
+    async fn mark_old_copy(
+        &self,
+        reads: &mut Reads,
+        pools: &[&Pool],
+        s: &Step<'_>,
+        name: &str,
+    ) -> Result<(), String> {
+        let lv = lvm::names::volume_lv(name);
+        if s.peer_has_data() {
+            for (place, _) in self.old_copies(reads, pools, None, &lv).await.found {
+                self.mark_stale(reads, &place, &lv).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Placed here again, whatever this node was in between, the copy gets
+    /// new metadata and a full sync.
+    async fn mark_stale(&self, reads: &mut Reads, place: &Place, lv: &str) -> Result<(), String> {
         let tags = reads.tags(&self.lvm, &place.vg, lv).await?;
         let del: Vec<&str> = tags
             .iter()
             .map(String::as_str)
-            .filter(|t| drbd::is_md_tag(t) || storage::is_from_tag(t))
+            .filter(|t| drbd::is_md_tag(t) || storage::is_copy_tag(t))
             .collect();
         if del.is_empty() {
             return Ok(());
         }
-        let r = self.lvm.change_tags(&place.vg, lv, &[], &del).await;
+        let r = self
+            .lvm
+            .change_tags(&place.vg, lv, &[storage::NEW_TAG], &del)
+            .await;
         reads.tags.remove(&place.vg);
         r.map_err(|e| e.to_string())
     }
@@ -528,6 +752,13 @@ impl Reconciler {
     }
 
     async fn down(&self, name: &str, r: &Resource) -> Result<(), String> {
+        // DRBD refuses an open device, but only after the demote it tries,
+        // and without quorum that waits for the frozen IO.
+        if r.is_primary() {
+            return Err(format!(
+                "{name} is in use on this node: stop what uses it first"
+            ));
+        }
         if r.suspended_by_user() {
             tracing::info!(volume = name, "resuming IO before down");
             self.drbd_cmd(&argv::resume_io(name), DRBD_TIMEOUT).await?;
@@ -535,26 +766,6 @@ impl Reconciler {
         tracing::info!(volume = name, "taking DRBD resource down");
         self.drbd_cmd(&argv::down(name), DRBD_TIMEOUT).await?;
         self.wait_down(name).await
-    }
-
-    /// The LV of that name in one of this node's thin pools.
-    async fn find_lv(
-        &self,
-        reads: &mut Reads,
-        pools: &[&Pool],
-        lv: &str,
-    ) -> Option<(Place, LvRow)> {
-        for p in pools {
-            let place = Place {
-                pool: p.name_any(),
-                vg: p.spec.vg.clone(),
-                thin: p.spec.thin_pool.clone(),
-            };
-            if let Ok(Some(row)) = reads.find(&self.lvm, &place.vg, lv, &place.thin).await {
-                return Some((place, row));
-            }
-        }
-        None
     }
 
     /// Down (resumed first if a snapshot round left it suspended), remove
@@ -565,14 +776,14 @@ impl Reconciler {
         reads: &mut Reads,
         name: &str,
         res: Option<&Resource>,
-        found: Option<&(Place, LvRow)>,
+        found: &[(Place, LvRow)],
     ) -> Result<(), String> {
         match res {
             Some(r) => self.down(name, r).await?,
             // Not tracked is not proof of down: lvremove follows.
             None => self.confirm_down(name).await?,
         }
-        if let Some((place, row)) = found {
+        for (place, row) in found {
             let removed = self.remove_volume(&place.vg, row).await;
             reads.invalidate(&place.vg);
             removed?;
@@ -648,7 +859,7 @@ impl Reconciler {
             .flat_map(|r| &r.connections)
             .filter_map(|(peer, c)| {
                 let r = a.replicas.iter().find(|r| &r.node == peer)?;
-                let target = drbd::socket(peer, r.port, &self.addresses).ok()?;
+                let target = drbd::socket(r).ok()?;
                 let (fresh, epoch) = lease(peer);
                 Some((
                     peer.clone(),
@@ -678,13 +889,16 @@ impl Reconciler {
             return;
         }
         // From the address DRBD uses here, as source-keyed rules see it.
-        let from = self.addresses.get(&self.node).copied();
+        let from = |volume: &str| {
+            let vol = vols.iter().find(|v| v.name_any() == volume)?;
+            Some(drbd::socket(self.my_replica(vol)?).ok()?.ip())
+        };
         // Boxed: a stream of borrowing closures trips the Send check of
         // the spawned reconcile loop.
         let probes: Vec<futures::future::BoxFuture<'static, std::io::Result<()>>> = due
             .iter()
-            .map(|(_, _, target)| {
-                let (host, target) = (self.drbd.host.clone(), *target);
+            .map(|(volume, _, target)| {
+                let (host, target, from) = (self.drbd.host.clone(), *target, from(volume));
                 Box::pin(
                     async move { host.connect(from, target, crate::peer::PROBE_TIMEOUT).await },
                 ) as futures::future::BoxFuture<'static, _>
@@ -790,6 +1004,15 @@ impl Reconciler {
             })
     }
 
+    /// Reports a disk a faulty pool keeps detached; true when it does.
+    fn note_detached(&self, name: &str, fault: Option<String>, facts: &mut Facts) -> bool {
+        let Some(why) = fault.filter(|_| !self.tracked(name).is_some_and(|r| attached(&r))) else {
+            return false;
+        };
+        facts.last_error = Some(format!("disk left detached: {why}"));
+        true
+    }
+
     async fn drbd_apply_steps(
         &mut self,
         reads: &mut Reads,
@@ -828,6 +1051,7 @@ impl Reconciler {
             });
             Some((b, chunk, place))
         } else {
+            self.mark_old_copy(reads, pools, s, &name).await?;
             None
         };
 
@@ -867,13 +1091,13 @@ impl Reconciler {
         }
         facts.restored_from = copy
             .as_ref()
-            .filter(|c| c.tagged && c.at_size)
+            .filter(|c| c.proven())
             .and(s.vol.spec.source.as_ref())
             .map(|src| src.snapshot.clone());
 
         let mut resolved = false;
-        if diskful && let (Some(rv), Some(r)) = (&s.vol.spec.resolve, s.res) {
-            resolved = self.resolve(s, rv, r).await?;
+        if diskful && let Some(r) = s.res {
+            resolved = self.resolve(s, r).await?;
         }
 
         if diskful && let Some(r) = s.res {
@@ -886,7 +1110,10 @@ impl Reconciler {
         let sick = backing.as_ref().and_then(|b| pool_fault(reads, &b.2));
 
         match adjust_blocker(s, snapshots, resolved) {
-            Some(why) => tracing::debug!(volume = name, why, "adjust held"),
+            Some(why) => {
+                tracing::debug!(volume = name, why, "adjust held");
+                complete = false;
+            }
             None => {
                 if let Some(held) = self.adjust_if_needed(s, &name, sick.is_some()).await? {
                     // Only the adjust waits; the rest of the pass runs.
@@ -897,12 +1124,7 @@ impl Reconciler {
             }
         }
 
-        if let Some(why) = sick
-            && !self.tracked(&name).is_some_and(|r| attached(&r))
-        {
-            facts.last_error = Some(format!("disk left detached: {why}"));
-            complete = false;
-        }
+        complete &= !self.note_detached(&name, sick, facts);
 
         if diskful {
             let lost = *rebuilt || s.prev_lost() || self.rebuilt_seen.contains(&name);
@@ -926,7 +1148,6 @@ impl Reconciler {
             volume: name,
             assignment: s.a,
             backing: backing.map(|(p, _)| p),
-            addresses: &self.addresses,
             chunk_bytes: backing.and_then(|(_, c)| c),
             access_mode: s.vol.spec.access_mode,
         };
@@ -976,11 +1197,19 @@ impl Reconciler {
         let (vol, prev) = (s.vol, s.prev);
         let lv = lvm::names::volume_lv(&vol.name_any());
         let vg = place.vg.as_str();
-        let rows = reads.lvs(&self.lvm, vg).await?;
+        let mut rows = reads.lvs(&self.lvm, vg).await?;
         let mut row = find_in_pool(&rows, &lv, &place.thin)?.cloned();
         let extent = reads.vg(&self.lvm, vg).await?.extent_bytes;
         let desired = storage::desired_bytes(gross_bytes(vol), extent);
         let rebuilt = row.is_none() && lost_after_report(prev);
+        if let Some(r) = &row
+            && r.size_bytes < desired
+            && s.restoring()
+            && self.drop_cut_short(reads, vg, r).await?
+        {
+            rows = reads.lvs(&self.lvm, vg).await?;
+            row = None;
+        }
         let restore = row.is_none() && s.restoring();
         let mut fallback = false;
         if row.is_none() {
@@ -993,7 +1222,7 @@ impl Reconciler {
                     );
                 }
                 let (r, fell_back) = self
-                    .restore_or_fall_back(&rows, source, s, place, &lv, desired)
+                    .restore_or_fall_back(reads, &rows, source, s, place, &lv, desired, extent)
                     .await;
                 fallback = fell_back;
                 r
@@ -1019,23 +1248,50 @@ impl Reconciler {
         if created {
             reads.created.insert(format!("{vg}/{lv}"));
         }
-        let restoring = s.restoring();
-        let r = row.ok_or_else(|| format!("LV {vg}/{lv} missing after create"))?;
-        let may_grow =
-            !s.round && (s.may_grow(created) || s.regrows(rebuilt && created, r.size_bytes));
+        let row = row.ok_or_else(|| format!("LV {vg}/{lv} missing after create"))?;
+        let (row, grown) = self
+            .activate_and_grow(reads, s, place, row, desired, created)
+            .await?;
+        Ok(Backing {
+            row,
+            grown,
+            created,
+            rebuilt,
+            restored: restore && !fallback,
+            fallback,
+        })
+    }
+
+    /// The LV active and, when [`Step::may_grow`] allows, at least `desired`
+    /// bytes; false while a needed growth waits.
+    async fn activate_and_grow(
+        &self,
+        reads: &mut Reads,
+        s: &Step<'_>,
+        place: &Place,
+        r: LvRow,
+        desired: u64,
+        created: bool,
+    ) -> Result<(LvRow, bool), String> {
+        let (vg, lv) = (place.vg.as_str(), r.name.as_str());
+        let mut may_grow = s.may_grow(created);
+        if r.size_bytes < desired && !may_grow && s.initialized() {
+            // An old copy, of before an expand: it syncs in full, so its old
+            // metadata may end up in the data area.
+            let tags = reads.tags(&self.lvm, vg, lv).await?;
+            may_grow = tags.iter().any(|t| t == storage::NEW_TAG);
+        }
+        let may_grow = may_grow && !s.round;
         let mut changed = false;
         if !r.active {
             changed = true;
-            self.lvm
-                .activate(vg, &lv)
-                .await
-                .map_err(|e| e.to_string())?;
+            self.lvm.activate(vg, lv).await.map_err(|e| e.to_string())?;
         }
         let mut grown = true;
         if r.size_bytes < desired && !may_grow {
             if s.round {
                 tracing::info!(lv, "backing LV grows after the snapshot round");
-            } else if restoring {
+            } else if s.restoring() {
                 tracing::info!(lv, "restored LV grows once its disk holds data");
             } else {
                 tracing::info!(lv, "backing LV grows once the DRBD disk is attached");
@@ -1050,40 +1306,87 @@ impl Reconciler {
             );
             changed = true;
             self.lvm
-                .extend(vg, &lv, desired)
+                .extend(vg, lv, desired)
                 .await
                 .map_err(|e| e.to_string())?;
         }
         let row = if changed {
             reads.invalidate(vg);
             reads
-                .find(&self.lvm, vg, &lv, &place.thin)
+                .find(&self.lvm, vg, lv, &place.thin)
                 .await?
                 .ok_or_else(|| format!("LV {vg}/{lv} vanished"))?
         } else {
             r
         };
-        Ok(Backing {
-            row,
-            grown,
-            created,
-            rebuilt,
-            restored: restore && !fallback,
-            fallback,
-        })
+        Ok((row, grown))
+    }
+
+    /// Removes a restored LV smaller than the volume that has no metadata
+    /// tag yet: a crash came between its lvcreate and its lvextend, or the
+    /// volume was made larger since. Growing it instead could leave metadata
+    /// written just before the crash in its data area.
+    async fn drop_cut_short(
+        &self,
+        reads: &mut Reads,
+        vg: &str,
+        row: &LvRow,
+    ) -> Result<bool, String> {
+        let tags = reads.tags(&self.lvm, vg, &row.name).await?;
+        let unfinished = tags.iter().any(|t| t == storage::NEW_TAG)
+            && tags.iter().any(|t| storage::is_copy_tag(t));
+        if unfinished {
+            tracing::warn!(
+                lv = row.name,
+                vg,
+                "restored LV never finished: cutting it again"
+            );
+            let removed = self.remove_volume(vg, row).await;
+            reads.invalidate(vg);
+            removed?;
+        }
+        Ok(unfinished)
+    }
+
+    /// Whether this node still cleans its snapshot LV of `snap`. One that
+    /// cannot be cleaned is used as it is: the restore then syncs.
+    async fn cleaning(&self, reads: &mut Reads, snap: &Snapshot, place: &Place) -> bool {
+        let lv = snapshot_lv_name(snap);
+        let uid = snap.metadata.uid.clone().unwrap_or_default();
+        // Any other trouble with that LV is for the restore itself to name.
+        let Ok(tagged) = reads.tagged(&self.lvm, &place.vg, &lv).await else {
+            return false;
+        };
+        if !matches!(
+            super::snap_tags(&tagged.tags, &uid),
+            super::SnapTags::Own(_)
+        ) || storage::tagged_bytes(&tagged.tags, storage::CLEAN_TAG_PREFIX).is_some()
+        {
+            return false;
+        }
+        let job = clean::Job {
+            uid,
+            snapshot: snap.name_any(),
+            vg: place.vg.clone(),
+            lv,
+        };
+        self.cleanings.want(job) == clean::Cleaning::Pending
     }
 
     /// Restores this replica's LV from its copy. A peer that cannot starts
     /// empty and syncs in full from the initial node (true); the initial
     /// node has nothing to sync from, so its error stands.
+    #[allow(clippy::too_many_arguments)]
     async fn restore_or_fall_back(
         &self,
+        reads: &mut Reads,
         rows: &[LvRow],
         source: Option<&Snapshot>,
         s: &Step<'_>,
         place: &Place,
         lv: &str,
         desired: u64,
+        extent: u64,
     ) -> (Result<(), String>, bool) {
         let vg = place.vg.as_str();
         // A discovery cleared the acks; this node's copy is still there and
@@ -1099,7 +1402,18 @@ impl Reconciler {
         // Pending digests may still prove the copies: a peer restores its
         // own, and a full sync overwrites it if the start is not clean.
         let created = if s.initial_node() || identical != Some(false) {
-            self.create_lv(rows, source, place, s.vol, lv, desired)
+            if let Some(snap) = source
+                && find_in_pool(rows, &snapshot_lv_name(snap), &place.thin)
+                    .is_ok_and(|r| r.is_some())
+                && self.cleaning(reads, snap, place).await
+            {
+                let e = format!(
+                    "this node's copy of snapshot {} is being cleaned: waiting for it",
+                    snap.name_any()
+                );
+                return (Err(e), false);
+            }
+            self.create_lv(reads, rows, source, place, s.vol, lv, desired)
                 .await
         } else {
             Err("the snapshot's copies differ: only the initial node's is used".to_owned())
@@ -1112,9 +1426,10 @@ impl Reconciler {
                 } else {
                     tracing::info!(lv, vg, error = %e, "{why}");
                 }
+                let bytes = storage::desired_bytes(desired.max(smallest_copy(source)), extent);
                 let r = self
                     .lvm
-                    .create(vg, &place.thin, lv, desired, &[storage::NEW_TAG])
+                    .create(vg, &place.thin, lv, bytes, &[storage::NEW_TAG])
                     .await
                     .map_err(|e2| format!("restore failed: {e}; the empty LV failed too: {e2}"));
                 (r, true)
@@ -1159,7 +1474,7 @@ impl Reconciler {
     /// error, and the pass's write carries the entry.
     async fn awaiting_own_entry(&self, s: &Step<'_>, copy: Option<&Copy>) -> bool {
         let Some(c) = copy else { return false };
-        if s.initial_node() || (c.tagged && c.at_size) {
+        if s.initial_node() || c.proven() {
             return false;
         }
         let attached = s
@@ -1210,7 +1525,7 @@ impl Reconciler {
         let mut copy = Copy {
             lv: format!("{}/{}", place.vg, row.name),
             tagged: false,
-            at_size: false,
+            clean: false,
         };
         let Some(snap) = source else {
             return Ok(Some(copy));
@@ -1220,16 +1535,9 @@ impl Reconciler {
         else {
             return Ok(Some(copy));
         };
-        let tag = storage::from_tag(vol_uid, snap_uid);
-        copy.tagged = reads
-            .tags(&self.lvm, &place.vg, &row.name)
-            .await?
-            .contains(&tag);
-        let rows = reads.lvs(&self.lvm, &place.vg).await?;
-        let size =
-            |name: &str| find_in_pool(&rows, name, &place.thin).map(|r| r.map(|r| r.size_bytes));
-        let (mine, theirs) = (size(&row.name)?, size(&snapshot_lv_name(snap))?);
-        copy.at_size = mine.is_some() && mine == theirs;
+        let tags = reads.tags(&self.lvm, &place.vg, &row.name).await?;
+        copy.tagged = tags.contains(&storage::from_tag(vol_uid, snap_uid));
+        copy.clean = storage::tagged_bytes(&tags, storage::CLEAN_TAG_PREFIX).is_some();
         Ok(Some(copy))
     }
 
@@ -1280,7 +1588,7 @@ impl Reconciler {
             let del: Vec<&str> = tags
                 .iter()
                 .map(String::as_str)
-                .filter(|t| drbd::is_md_tag(t) || storage::is_from_tag(t))
+                .filter(|t| drbd::is_md_tag(t) || storage::is_copy_tag(t))
                 .collect();
             let r = self
                 .lvm
@@ -1323,9 +1631,8 @@ impl Reconciler {
     /// the source snapshot in restoredFrom: clearing the bitmap beside an
     /// empty disk would declare it in sync. Without that on every peer it
     /// starts after `init_wait` as the sync source. So it does when this
-    /// node's LV is not `at_snapshot_size`: metadata of another size leaves
-    /// old metadata in the data area. A node whose LV is not this restore's
-    /// copy never starts it.
+    /// node's copy is not clean: its old metadata lies in the data area. A
+    /// node whose LV is not this restore's copy never starts it.
     ///
     /// `identical`: the snapshot's copiesIdentical. Only true clears the
     /// bitmap; false starts as the sync source at once; pending is waited
@@ -1382,9 +1689,9 @@ impl Reconciler {
                 "LV {lv} is not this restore's copy of snapshot {snap}; delete the claim and restore again"
             ));
         }
-        let at_snapshot_size = copy.is_some_and(|c| c.at_size);
+        let clean = copy.is_some_and(|c| c.clean);
         // Copies that differ prove nothing: the peers sync from here.
-        let proving = source.filter(|_| at_snapshot_size && identical != Some(false));
+        let proving = source.filter(|_| clean && identical != Some(false));
         let cached = s.vol.status.as_ref().map_or(&[][..], |st| &st.replicas);
         let mut waiting = unready_peers(s, r, &self.node, proving, cached);
         if proving.is_some() && identical == Some(true) && waiting.is_empty() {
@@ -1415,9 +1722,8 @@ impl Reconciler {
             );
             return Ok(());
         }
-        if source.is_some() && (identical != Some(true) || !at_snapshot_size || !waiting.is_empty())
-        {
-            log_source_start(name, &waiting, at_snapshot_size, identical);
+        if source.is_some() && (identical != Some(true) || !clean || !waiting.is_empty()) {
+            log_source_start(name, &waiting, clean, identical);
             self.drbd_cmd(&argv::start_as_source(name), DRBD_TIMEOUT)
                 .await?;
             self.init_started.remove(name);
@@ -1632,59 +1938,69 @@ impl Reconciler {
         Ok(Resize::Done)
     }
 
-    /// Spec.resolve: the non-survivor discards its data once per epoch; the
-    /// survivor reconnects its StandAlone diskful connections. Returns true
-    /// when this pass changed a connection.
-    async fn resolve(&mut self, s: &Step<'_>, rv: &Resolve, r: &Resource) -> Result<bool, String> {
-        let name = s.vol.name_any();
-        // Only while the controller's latched SplitBrain holds: a resolve
-        // left over from an earlier split must not discard a later good side.
-        let split = s.vol.status.as_ref().is_some_and(|st| {
-            model::condition::is_true(&st.conditions, model::condition::types::SPLIT_BRAIN)
-        });
-        if !split {
-            return Ok(false);
-        }
-        let survivor_diskful =
-            s.a.replicas
-                .iter()
-                .any(|x| x.node == rv.survivor && x.role == Role::Diskful);
-        if !survivor_diskful {
-            tracing::warn!(
-                volume = name,
-                survivor = rv.survivor,
-                "resolve survivor is not a diskful replica: ignored"
-            );
-            return Ok(false);
-        }
-        if rv.survivor == self.node {
-            let mut connected = false;
-            for (peer, c) in &r.connections {
-                let diskful_peer =
-                    s.a.replicas
-                        .iter()
-                        .any(|x| &x.node == peer && x.role == Role::Diskful);
-                if diskful_peer && c.state == "StandAlone" {
-                    tracing::info!(volume = name, peer, "survivor reconnecting");
-                    self.drbd_cmd(&argv::connect_peer(&name, peer), DRBD_TIMEOUT)
-                        .await?;
-                    connected = true;
-                }
+    /// Acts on each split pair of this node by itself: a loser discards
+    /// toward the survivor only, since two losers that both discard refuse
+    /// each other for good. Returns true when it changed a connection.
+    async fn resolve(&mut self, s: &Step<'_>, r: &Resource) -> Result<bool, String> {
+        let name = &s.vol.name_any();
+        let survivor = s
+            .vol
+            .spec
+            .resolve
+            .as_ref()
+            .map(|x| x.survivor.as_str())
+            .filter(|n| {
+                s.a.replicas
+                    .iter()
+                    .any(|x| x.node == *n && x.role == Role::Diskful)
+            });
+        let mut changed = false;
+        for peer in split_peers(s.vol, &self.node) {
+            // A missing connection is the adjust's work.
+            let Some(state) = r.connections.get(peer).map(|c| c.state.as_str()) else {
+                continue;
+            };
+            if state == "Connected" {
+                continue;
             }
-            return Ok(connected);
+            let alone = state == "StandAlone";
+            if survivor == Some(peer) {
+                if alone {
+                    self.discard_toward(s, r, peer).await?;
+                    changed = true;
+                }
+                continue;
+            }
+            // Its discard flag, from a survivor since changed or withdrawn,
+            // would still give up this node's data once the peer returns.
+            let may_connect =
+                survivor.is_some_and(|n| n == self.node || both_follow(s, r, peer, n));
+            if alone && !may_connect {
+                continue;
+            }
+            let unflagged = self.unflagged.get(name).is_some_and(|p| p.contains(peer));
+            // A Primary never discards, and del-peer under writes is a risk
+            // for nothing.
+            if !unflagged && !r.is_primary() {
+                self.drop_discard_flag(s, name, peer).await?;
+                changed = true;
+            } else if alone {
+                tracing::info!(volume = name, peer, "reconnecting after a split brain");
+                self.drbd_cmd(&argv::connect_peer(name, peer), DRBD_TIMEOUT)
+                    .await?;
+                changed = true;
+            }
         }
-        let standalone = r
-            .connections
-            .get(&rv.survivor)
-            .is_some_and(|c| c.state == "StandAlone");
-        let key = (
-            name.clone(),
-            rv.survivor.clone(),
-            s.vol.metadata.generation.unwrap_or_default(),
-        );
-        if !standalone || self.resolved.contains(&key) {
-            return Ok(false);
-        }
+        Ok(changed)
+    }
+
+    async fn discard_toward(
+        &mut self,
+        s: &Step<'_>,
+        r: &Resource,
+        survivor: &str,
+    ) -> Result<(), String> {
+        let name = &s.vol.name_any();
         if r.is_primary() || s.prev.is_some_and(|p| p.in_use) {
             return Err(format!(
                 "resolve needs the volume unpublished on {}",
@@ -1693,29 +2009,57 @@ impl Reconciler {
         }
         tracing::warn!(
             volume = name,
-            survivor = rv.survivor,
+            survivor,
             "discarding local data to resolve split brain"
         );
-        self.drbd_cmd(&argv::disconnect(&name), DRBD_TIMEOUT)
+        if let Some(p) = self.unflagged.get_mut(name) {
+            p.remove(survivor);
+        }
+        self.drbd_cmd(&argv::disconnect_peer(name, survivor), DRBD_TIMEOUT)
             .await?;
-        self.drbd_cmd(&argv::connect_discard(&name), DRBD_TIMEOUT)
+        self.drbd_cmd(&argv::connect_discard(name, survivor), DRBD_TIMEOUT)
             .await?;
-        self.resolved.insert(key);
-        Ok(true)
+        Ok(())
+    }
+
+    /// Connects `peer` anew, without a discard flag a former resolve may
+    /// have left on the connection.
+    async fn drop_discard_flag(
+        &mut self,
+        s: &Step<'_>,
+        name: &str,
+        peer: &str,
+    ) -> Result<(), String> {
+        let Some(id) =
+            s.a.replicas
+                .iter()
+                .find(|x| x.node == peer)
+                .map(|x| x.node_id)
+        else {
+            return Ok(());
+        };
+        tracing::info!(volume = name, peer, "new connection without a discard flag");
+        self.drbd_cmd(&argv::disconnect_peer(name, peer), DRBD_TIMEOUT)
+            .await?;
+        self.drbd_cmd(&argv::del_peer(name, id), DRBD_TIMEOUT)
+            .await?;
+        // At once: until then the peer is missing from the quorum.
+        self.drbd_cmd(&argv::adjust(name), DRBD_TIMEOUT).await?;
+        self.unflagged
+            .entry(name.to_owned())
+            .or_default()
+            .insert(peer.to_owned());
+        Ok(())
     }
 
     async fn probe_port(&self, mine: &AssignedReplica) -> Result<(), String> {
-        let addr = self
-            .addresses
-            .get(&self.node)
-            .ok_or_else(|| format!("node {} has no InternalIP", self.node))?;
-        let port = mine.port.ok_or("assignment has no port for this node")?;
-        let (host, ip) = (self.drbd.host.clone(), *addr);
+        let at = drbd::socket(mine)?;
+        let (host, ip, port) = (self.drbd.host.clone(), at.ip(), at.port());
         let busy = tokio::task::spawn_blocking(move || host.port_in_use(ip, port))
             .await
             .map_err(|e| e.to_string())?;
         if busy {
-            return Err(format!("DRBD port {port} on {addr} is in use"));
+            return Err(format!("DRBD port {port} on {ip} is in use"));
         }
         Ok(())
     }
@@ -1763,10 +2107,9 @@ impl Reconciler {
             && now < r.next
         {
             return Ok(Some(format!(
-                "adjust {name} does not converge: drbdadm plans the same commands after each adjust ({}); tried {} times, next in {} s",
+                "adjust {name} does not converge: drbdadm plans the same commands after each adjust ({}); tried {} times",
                 planned.lines().next().unwrap_or_default(),
-                r.times,
-                (r.next - now).as_secs()
+                r.times
             )));
         }
         tracing::info!(volume = name, planned, "adjusting");
@@ -1827,12 +2170,19 @@ impl Reconciler {
     /// deadline.
     pub(super) async fn freeze(&mut self, vol: &Volume, snaps: &[&Snapshot]) -> Vec<StatusWrite> {
         let name = vol.name_any();
-        if vol.spec.replicas < 2 || !self.drbd_available() {
+        if vol.spec.replicas < 2 {
             return Vec::new();
         }
         // Leaving or deleted: down resumes first.
         let staying = vol.metadata.deletion_timestamp.is_none() && self.my_replica(vol).is_some();
-        if !staying || !self.suspended(&name) {
+        let frozen = if self.drbd_available() {
+            staying && self.suspended(&name)
+        } else {
+            // A lost event stream must not outlast the deadline: go by this
+            // run's own suspends, a second resume-io does nothing.
+            self.freezes.contains_key(&name)
+        };
+        if !frozen {
             self.freezes.remove(&name);
             return Vec::new();
         }
@@ -1842,12 +2192,7 @@ impl Reconciler {
             round: None,
         });
         let (since, round) = (freeze.since, freeze.round.clone());
-        let holding: Vec<&Snapshot> = snaps
-            .iter()
-            .copied()
-            .filter(|s| s.is_of(vol) && holds_freeze(s))
-            .filter(|s| round.is_none() || s.metadata.uid == round)
-            .collect();
+        let holding = holding(vol, snaps, round.as_deref());
         let after = model::snapshot::RESUME_AFTER;
         if !holding.is_empty() && now.duration_since(since) < after {
             return Vec::new();
@@ -1863,11 +2208,9 @@ impl Reconciler {
                 "snapshot round still running at this node's deadline: resuming"
             );
         }
-        if let Err(e) = self.drbd_cmd(&argv::resume_io(&name), DRBD_TIMEOUT).await {
-            tracing::warn!(volume = name, error = %e, "resume-io failed");
+        if !self.resume(&name).await {
             return Vec::new();
         }
-        self.freezes.remove(&name);
         let error = format!("IO resumed here {} s after its suspend", after.as_secs());
         holding
             .into_iter()
@@ -1892,6 +2235,94 @@ impl Reconciler {
                 })
             })
             .collect()
+    }
+
+    /// Resumes IO of `volume`; false when that failed and it stays frozen.
+    pub async fn resume(&mut self, volume: &str) -> bool {
+        if let Err(e) = self.drbd_cmd(&argv::resume_io(volume), DRBD_TIMEOUT).await {
+            tracing::warn!(volume, error = %e, "resume-io failed");
+            return false;
+        }
+        self.freezes.remove(volume);
+        true
+    }
+
+    /// Volumes whose IO this agent still holds suspended.
+    pub fn frozen(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.freezes.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// For an agent about to exit, which no pass follows: resumes every
+    /// volume no round needs frozen any more, and returns the rounds to
+    /// fail before the others may resume. A copy already acked keeps its
+    /// round, so its volume stays frozen until `give_up`.
+    ///
+    /// By `freezes`, not the tracker: it may not show the last suspend yet.
+    pub async fn thaw(
+        &mut self,
+        volumes: &[Arc<Volume>],
+        snapshots: &[Arc<Snapshot>],
+        give_up: bool,
+    ) -> Vec<RoundToFail> {
+        let snaps: Vec<&Snapshot> = snapshots.iter().map(AsRef::as_ref).collect();
+        let mut rounds = Vec::new();
+        for name in self.frozen() {
+            let Some(freeze) = self.freezes.get(&name).cloned() else {
+                continue;
+            };
+            let expired = freeze.since.elapsed() >= model::snapshot::RESUME_AFTER;
+            let holding = volumes
+                .iter()
+                .find(|v| v.name_any() == name)
+                .map_or_default(|v| holding(v, &snaps, freeze.round.as_deref()));
+            let unfailed: Vec<&Snapshot> = holding
+                .into_iter()
+                .filter(|s| !(in_round(s) && self.my_ack(s).is_some_and(|a| !a.ok)))
+                .collect();
+            if expired || unfailed.is_empty() {
+                tracing::info!(volume = name, "resuming IO before the agent exits");
+                self.resume(&name).await;
+                continue;
+            }
+            let taken = |s: &Snapshot| {
+                self.my_ack(s)
+                    .is_some_and(|a| a.phase == SnapshotPhase::Taking && a.ok)
+            };
+            // Without its status a round cannot be failed.
+            if !unfailed.iter().all(|s| in_round(s))
+                || (!give_up && unfailed.iter().any(|s| taken(s)))
+            {
+                continue;
+            }
+            rounds.push(RoundToFail {
+                volume: name,
+                acks: unfailed
+                    .iter()
+                    .filter_map(|s| {
+                        let ack = super::ack(
+                            &self.node,
+                            s.status.as_ref()?.phase?,
+                            super::Taken::of(self.my_ack(s)),
+                            Err(AGENT_STOPPED.to_owned()),
+                        );
+                        Some((
+                            StatusWrite::Snapshot {
+                                name: s.name_any(),
+                                ack,
+                            },
+                            s.metadata.resource_version.clone(),
+                        ))
+                    })
+                    .collect(),
+            });
+        }
+        rounds
+    }
+
+    fn my_ack<'a>(&self, s: &'a Snapshot) -> Option<&'a SnapshotAck> {
+        s.status.as_ref()?.acks.iter().find(|a| a.node == self.node)
     }
 
     /// The next resume deadline still ahead, for the reconcile loop's timer.
@@ -2016,34 +2447,6 @@ impl Step<'_> {
             .is_some_and(is_lost)
     }
 
-    /// The initial node of a restore, restored again this pass after a
-    /// loss, beside a diskful peer whose device is larger than this LV
-    /// gives: at the snapshot's size the attach would be refused and
-    /// nothing grows first. Grown before its metadata, it starts as the
-    /// sync source (no longer at the snapshot's size, so never clear-bitmap).
-    fn regrows(&self, restored_again: bool, lv_bytes: u64) -> bool {
-        if !(restored_again && self.restoring() && self.initial_node()) {
-            return false;
-        }
-        let usable = drbd_config::usable_bytes(lv_bytes, model::keys::PEER_SLOTS);
-        let larger = self.vol.status.iter().flat_map(|st| &st.replicas).any(|e| {
-            e.node != self.mine.node
-                && self
-                    .a
-                    .replicas
-                    .iter()
-                    .any(|p| p.node == e.node && drbd::is_diskful(p))
-                && e.size_bytes.is_some_and(|b| b > usable)
-        });
-        if larger {
-            tracing::warn!(
-                volume = self.vol.name_any(),
-                "restored again beside a grown peer: growing before attach"
-            );
-        }
-        larger
-    }
-
     /// A restore that has not made its first data yet.
     fn restoring(&self) -> bool {
         self.vol.restoring().is_some()
@@ -2056,21 +2459,35 @@ impl Step<'_> {
             .is_some_and(|st| st.initialized_at.is_some())
     }
 
+    /// Another diskful replica is UpToDate, as last reported.
+    fn peer_has_data(&self) -> bool {
+        let entries = self
+            .vol
+            .status
+            .as_ref()
+            .map_or_default(|st| st.replicas.as_slice());
+        self.a
+            .replicas
+            .iter()
+            .filter(|p| p.role == Role::Diskful && p.node != self.mine.node)
+            .any(|p| {
+                entries
+                    .iter()
+                    .any(|e| e.node == p.node && e.disk_state.as_deref() == Some("UpToDate"))
+            })
+    }
+
     /// Growth moves the end of the device where internal metadata lives, so
     /// an existing LV grows only under an attached disk (DRBD relocates its
-    /// metadata online) or right after this pass created it. A restore keeps
-    /// its snapshot's size until its disk holds data: fresh metadata then
-    /// lands where the source's was, the copies stay identical, and the
-    /// grown part syncs through the resize.
+    /// metadata online) or right after this pass created it. A restore made
+    /// larger before its first data waits for that data: the old metadata
+    /// would end up in the data area of a copy that counts as proven.
     fn may_grow(&self, created: bool) -> bool {
         let disk = self
             .res
             .and_then(|r| r.devices.get(&VOLUME))
             .and_then(|d| d.disk.as_deref());
-        if self.restoring() {
-            return holds_data(disk);
-        }
-        created || holds_data(disk) || disk == Some("Inconsistent")
+        created || holds_data(disk) || (!self.restoring() && disk == Some("Inconsistent"))
     }
 
     fn initial_node(&self) -> bool {
@@ -2088,16 +2505,12 @@ enum SourceStart {
     NotAllUsable,
 }
 
-fn source_start_cause(
-    waiting: &[&str],
-    at_snapshot_size: bool,
-    identical: Option<bool>,
-) -> SourceStart {
+fn source_start_cause(waiting: &[&str], clean: bool, identical: Option<bool>) -> SourceStart {
     // Differing copies start at once by design: a peer not joined yet
     // syncs whenever it connects.
-    if at_snapshot_size && identical == Some(false) {
+    if clean && identical == Some(false) {
         SourceStart::CopiesDiffer
-    } else if at_snapshot_size && waiting.is_empty() {
+    } else if clean && waiting.is_empty() {
         SourceStart::DigestsPending
     } else {
         SourceStart::NotAllUsable
@@ -2105,10 +2518,10 @@ fn source_start_cause(
 }
 
 /// Differing copies are a known cause; digests still pending past their
-/// bound, a lost peer or a size mismatch deserve a warning.
-fn log_source_start(name: &str, waiting: &[&str], at_snapshot_size: bool, identical: Option<bool>) {
+/// bound, a lost peer or a copy not clean deserve a warning.
+fn log_source_start(name: &str, waiting: &[&str], clean: bool, identical: Option<bool>) {
     let why = "source here, others full-sync";
-    match source_start_cause(waiting, at_snapshot_size, identical) {
+    match source_start_cause(waiting, clean, identical) {
         SourceStart::CopiesDiffer => {
             tracing::info!(volume = name, ?waiting, "snapshot copies differ: {why}");
         }
@@ -2119,7 +2532,7 @@ fn log_source_start(name: &str, waiting: &[&str], at_snapshot_size: bool, identi
             tracing::warn!(
                 volume = name,
                 ?waiting,
-                at_snapshot_size,
+                clean,
                 "copies not all usable: {why}"
             );
         }

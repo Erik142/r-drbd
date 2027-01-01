@@ -62,6 +62,7 @@ fn volume(name: &str, size: u64, replicas: u32) -> Volume {
                     pool: Some(POOL.into()),
                     node_id: 0,
                     port: None,
+                    address: None,
                     role: Role::Diskful,
                 }],
                 minor: None,
@@ -1040,15 +1041,15 @@ fn digested(a: SnapshotAck) -> SnapshotAck {
 }
 
 #[derive(Debug, Default)]
-struct FakeHasher(std::sync::Mutex<Vec<(String, String)>>);
+struct FakeHasher(std::sync::Mutex<Vec<(String, String, u64)>>);
 
 #[async_trait::async_trait]
 impl digest::Hasher for FakeHasher {
-    async fn digest(&self, vg: &str, lv: &str) -> Result<digest::Digest, String> {
-        self.0.lock().unwrap().push((vg.into(), lv.into()));
+    async fn digest(&self, vg: &str, lv: &str, bytes: u64) -> Result<digest::Digest, String> {
+        self.0.lock().unwrap().push((vg.into(), lv.into(), bytes));
         Ok(digest::Digest {
             hex: "ab".repeat(32),
-            bytes: GIB,
+            bytes,
         })
     }
 }
@@ -1065,6 +1066,7 @@ async fn a_ready_holder_acks_its_digest_once_hashed() {
     snap.status.as_mut().unwrap().source_replicas = Some(2);
     let snap = Arc::new(snap);
     reads(&x, &[lv_row("pvc-1+snap-1", GIB_KIB, St::Inactive)]);
+    expect_tags(&x, &[("pvc-1+snap-1", &["r-drbd.clean.1073741824"])]);
     let w = r.pass(&[pool()], &[], std::slice::from_ref(&snap)).await;
     assert_eq!(snapshot_acks(&w), vec![]);
     for _ in 0..100 {
@@ -1075,7 +1077,7 @@ async fn a_ready_holder_acks_its_digest_once_hashed() {
     }
     assert_eq!(
         *hasher.0.lock().unwrap(),
-        [(VG.to_owned(), "pvc-1+snap-1".to_owned())]
+        [(VG.to_owned(), "pvc-1+snap-1".to_owned(), GIB)]
     );
 
     reads(&x, &[lv_row("pvc-1+snap-1", GIB_KIB, St::Inactive)]);
@@ -1091,6 +1093,50 @@ async fn a_ready_holder_acks_its_digest_once_hashed() {
     assert_eq!(snapshot_acks(&w), vec![]);
     x.assert_done();
     assert_eq!(hasher.0.lock().unwrap().len(), 1);
+}
+
+#[derive(Debug, Default)]
+struct FakeCleaner(std::sync::Mutex<Vec<clean::Job>>);
+
+#[async_trait::async_trait]
+impl clean::Cleaner for FakeCleaner {
+    async fn clean(&self, job: &clean::Job) -> Result<(), String> {
+        self.0.lock().unwrap().push(job.clone());
+        Ok(())
+    }
+}
+
+/// A digest vouches for the zeroes past the data too: cleaned first.
+#[tokio::test]
+async fn a_ready_holder_cleans_its_copy_before_its_digest() {
+    let x = Arc::new(ScriptedExec::new());
+    let (hasher, cleaner) = (
+        Arc::new(FakeHasher::default()),
+        Arc::new(FakeCleaner::default()),
+    );
+    let mut r = Reconciler::new(NODE, x.clone())
+        .with_digests(Digests::new(hasher.clone(), None))
+        .with_cleanings(Cleanings::new(cleaner.clone(), None));
+    let mut snap = snapshot("snap-1", "pvc-1", SnapshotPhase::Ready);
+    snap.status.as_mut().unwrap().source_replicas = Some(2);
+    reads(&x, &[lv_row("pvc-1+snap-1", GIB_KIB, St::Inactive)]);
+    expect_tags(&x, &[("pvc-1+snap-1", &["r-drbd.snap.uid-snap-1.1.2"])]);
+    let w = r.pass(&[pool()], &[], &[Arc::new(snap)]).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    x.assert_done();
+    assert_eq!(snapshot_acks(&w), vec![]);
+    assert_eq!(
+        *cleaner.0.lock().unwrap(),
+        [clean::Job {
+            uid: "uid-snap-1".into(),
+            snapshot: "snap-1".into(),
+            vg: VG.into(),
+            lv: "pvc-1+snap-1".into(),
+        }]
+    );
+    assert!(hasher.0.lock().unwrap().is_empty());
 }
 
 /// A single-replica source has no superblock and one copy: no digest.
@@ -1800,6 +1846,55 @@ async fn pool_without_zeroing_gets_it() {
     expect_vgs(&x);
     let w = run(&x, vec![], vec![]).await;
     assert_eq!(w[0].body()["status"]["conditions"][0]["status"], "True");
+}
+
+#[tokio::test]
+async fn an_empty_inactive_thin_pool_is_activated() {
+    let down = pool_row()
+        .replace(r#""lv_active_locally":"1""#, r#""lv_active_locally":"0""#)
+        .replace(r#""data_percent":"10.00""#, r#""data_percent":"""#);
+    let x = Arc::new(ScriptedExec::new());
+    x.expect(
+        lvm::cmd::lvs(VG),
+        ok(&json("lv", std::slice::from_ref(&down))),
+    )
+    .expect(lvm::cmd::activate(VG, THIN), ok(""));
+    expect_lvs(&x, &[]);
+    expect_vgs(&x);
+    let w = run(&x, vec![], vec![]).await;
+    assert_eq!(w[0].body()["status"]["conditions"][0]["status"], "True");
+
+    // With an LV in it, someone may be repairing it.
+    let x = Arc::new(ScriptedExec::new());
+    let rows = [down, foreign_row("pvc-9", THIN)];
+    x.expect(lvm::cmd::lvs(VG), ok(&json("lv", &rows)));
+    expect_vgs(&x);
+    Reconciler::new(NODE, x.clone())
+        .pass(&[pool()], &[], &[])
+        .await;
+    assert!(
+        !x.seen.lock().unwrap().iter().any(|a| a[0] == "lvchange"),
+        "activated"
+    );
+}
+
+#[test]
+fn a_thin_pool_belongs_to_its_oldest_pool() {
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+    let at = |name: &str, thin: &str, s: i64| {
+        let mut p = Arc::unwrap_or_clone(pool_in(name, VG, thin));
+        p.metadata.creation_timestamp =
+            Some(Time(k8s_openapi::jiff::Timestamp::from_second(s).unwrap()));
+        p
+    };
+    let (a, b, c) = (at("a", THIN, 9), at("b", THIN, 5), at("c", "other", 1));
+    let all = [&a, &b, &c];
+    assert_eq!(shares_with(&a, &all).as_deref(), Some("b"));
+    assert_eq!(shares_with(&b, &all), None);
+    assert_eq!(shares_with(&c, &all), None, "another thin pool of the VG");
+    // Created in the same second.
+    let twin = at("aa", THIN, 5);
+    assert_eq!(shares_with(&b, &[&twin, &b]).as_deref(), Some("aa"));
 }
 
 #[tokio::test]
