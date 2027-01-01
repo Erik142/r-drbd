@@ -47,7 +47,7 @@ spec:
         - {key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30}
       containers:
         - name: controller
-          image: ghcr.io/erik142/r-drbd:sha-3e900c2
+          image: ghcr.io/erik142/r-drbd:sha-4e1c455
           imagePullPolicy: IfNotPresent
           args: ["controller"]
           # No runAsUser: OpenShift assigns one and refuses any other.

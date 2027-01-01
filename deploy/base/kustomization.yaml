@@ -14,4 +14,4 @@ resources:
 # deploy/dev follows :latest instead.
 images:
   - name: ghcr.io/erik142/r-drbd
-    newTag: sha-3e900c2
+    newTag: sha-4e1c455

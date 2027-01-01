@@ -22,7 +22,7 @@ Use it for development only: agents can end up on different builds, and an agent
 
 Each build on main is tagged `sha-<short commit>`, each release `v<version>`, in `ghcr.io/erik142/r-drbd` for amd64 and arm64.
 The image `talos/` takes is tagged `talos-sha-<short commit>` and `talos-latest`; see [Talos](../docs/talos.md).
-`sha-3e900c2`, the current pin, is amd64 only: on arm64, pin a build published for both.
+`sha-4e1c455`, the current pin, is amd64 only: on arm64, pin a build published for both.
 A release bumps every place that names the tag together: `base/20-controller.yaml`, `base/30-agent.yaml` and `newTag` in `base/kustomization.yaml`.
 A workspace test fails when those places disagree.
 Changing the tag changes the pod spec, so `kubectl apply -k` rolls both.
