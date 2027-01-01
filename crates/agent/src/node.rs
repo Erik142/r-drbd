@@ -330,51 +330,29 @@ pub async fn watch_for_module(exec: &dyn Exec, events: &dyn NodeEvents, every: D
     }
 }
 
-/// r-drbd sets no handlers, so the kernel's helper calls do nothing for
-/// it, and on a host without drbdadm each one fails with a warning in
-/// the kernel log; `disabled` ends them. A helper that exists stays: it
-/// may serve the host's own resources. Existence is asked on the host,
-/// where its symlinks resolve; an unknown answer leaves it alone.
-pub async fn disable_dead_helper(exec: &dyn Exec, host_root: &Path) {
+/// The helper path written over `disabled`; nothing exists there.
+const NO_HELPER: &str = "/run/r-drbd/no-helper";
+
+/// The kernel reports a split brain on events2 only as a helper call, and
+/// with `usermode_helper=disabled` it makes none: the agent would then
+/// reconnect the split peers. Any other value is left alone, as r-drbd
+/// sets no handlers and a call that fails changes nothing.
+pub fn enable_helper_events(host_root: &Path) {
     let param = host_root.join(HELPER_PARAM);
     let Ok(current) = std::fs::read_to_string(&param) else {
         return;
     };
-    let helper = current.trim();
-    if helper.is_empty() || helper == "disabled" {
+    if current.trim() != "disabled" {
         return;
     }
-    match run_any(exec, &argv(&["test", "-e", helper]), CHECK_TIMEOUT).await {
-        Ok(out) if out.exit_code == Some(1) => {}
-        Ok(out) if out.exit_code == Some(0) => {
-            tracing::info!(
-                helper,
-                "DRBD usermode helper exists on the host, left as is"
-            );
-            return;
-        }
-        Ok(out) => {
-            tracing::warn!(
-                helper,
-                exit = ?out.exit_code,
-                "DRBD usermode helper not checked, left as is"
-            );
-            return;
-        }
-        Err(e) => {
-            tracing::warn!(helper, error = %e, "DRBD usermode helper not checked, left as is");
-            return;
-        }
-    }
-    match std::fs::write(&param, "disabled") {
+    match std::fs::write(&param, NO_HELPER) {
         Ok(()) => tracing::info!(
-            helper,
-            "DRBD usermode helper absent on the host: set to disabled"
+            helper = NO_HELPER,
+            "DRBD usermode helper was disabled: set, so split brain is reported"
         ),
         Err(e) => tracing::warn!(
-            helper,
             error = %e,
-            "DRBD usermode helper absent on the host and could not be disabled"
+            "DRBD usermode helper is disabled and could not be set: split brain may be reported late"
         ),
     }
 }
@@ -824,50 +802,20 @@ mod tests {
         assert_eq!(ev.0.lock().unwrap()[0].1, MODULE_MISSING);
     }
 
-    #[tokio::test]
-    async fn dead_helper_disabled_live_helper_kept() {
+    #[test]
+    fn a_disabled_helper_is_replaced_and_others_kept() {
         let root = std::env::temp_dir().join(format!("r-drbd-helper-{}", std::process::id()));
         let param = root.join(HELPER_PARAM);
         std::fs::create_dir_all(param.parent().unwrap()).unwrap();
-        let x = ScriptedExec::new();
-        // No module: nothing to read, nothing asked, nothing written.
-        disable_dead_helper(&x, &root).await;
+        // No module: nothing to read, nothing written.
+        enable_helper_events(&root);
         assert!(!param.exists());
-        // The default helper, absent on the host.
+        std::fs::write(&param, "disabled\n").unwrap();
+        enable_helper_events(&root);
+        assert_eq!(std::fs::read_to_string(&param).unwrap(), NO_HELPER);
         std::fs::write(&param, "/sbin/drbdadm\n").unwrap();
-        x.expect(
-            argv(&["test", "-e", "/sbin/drbdadm"]),
-            crate::exec::scripted::code(1, "", ""),
-        );
-        disable_dead_helper(&x, &root).await;
-        assert_eq!(std::fs::read_to_string(&param).unwrap(), "disabled");
-        // Already disabled: stays, nothing asked.
-        disable_dead_helper(&x, &root).await;
-        assert_eq!(std::fs::read_to_string(&param).unwrap(), "disabled");
-        // A helper the host has (its symlinks resolve there): left to it.
-        std::fs::write(&param, "/usr/sbin/drbdadm\n").unwrap();
-        x.expect(argv(&["test", "-e", "/usr/sbin/drbdadm"]), ok(""));
-        disable_dead_helper(&x, &root).await;
-        assert_eq!(
-            std::fs::read_to_string(&param).unwrap(),
-            "/usr/sbin/drbdadm\n"
-        );
-        // Unknown, a failed spawn or an odd exit code: left alone too.
-        x.expect(
-            argv(&["test", "-e", "/usr/sbin/drbdadm"]),
-            Err("spawn test: no such file".into()),
-        )
-        .expect(
-            argv(&["test", "-e", "/usr/sbin/drbdadm"]),
-            crate::exec::scripted::code(127, "", "test: not found"),
-        );
-        disable_dead_helper(&x, &root).await;
-        disable_dead_helper(&x, &root).await;
-        assert_eq!(
-            std::fs::read_to_string(&param).unwrap(),
-            "/usr/sbin/drbdadm\n"
-        );
-        x.assert_done();
+        enable_helper_events(&root);
+        assert_eq!(std::fs::read_to_string(&param).unwrap(), "/sbin/drbdadm\n");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
