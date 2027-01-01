@@ -92,7 +92,7 @@ OpenShift and MicroShift: `deploy/base/00-namespace-rbac.yaml` already binds the
 On plain Kubernetes that binding is harmless: its role does not exist.
 OpenShift hosts have no DRBD module and cannot take one by package; see [OpenShift](openshift.md).
 
-Air-gapped clusters: the manifests pull `ghcr.io/epheo/r-drbd` and the CSI sidecars from `registry.k8s.io`.
+Air-gapped clusters: the manifests pull `ghcr.io/erik142/r-drbd` and the CSI sidecars from `registry.k8s.io`.
 Mirror them and patch the images with a kustomize overlay.
 
 Check that it runs:
@@ -139,8 +139,8 @@ See [Pools](pools.md) for details.
 
 `deploy/base` ships two classes, both for tier `nvme`:
 
-- `r-drbd-local`: 1 replica.
-- `r-drbd-replicated`: 2 replicas.
+- `r-drbd-local`: 1 replica. Deleting a PVC deletes its data.
+- `r-drbd-replicated`: 2 replicas, `reclaimPolicy: Retain`. Deleting a PVC keeps the data until you [reclaim the volume](volumes.md#retained-volumes).
 
 And one VolumeSnapshotClass, `r-drbd`.
 
@@ -166,7 +166,7 @@ Then:
 
 ## Uninstall
 
-1. Delete every PVC and VolumeSnapshot backed by r-drbd, and wait for the Volumes and Snapshots to go.
+1. Delete every PVC and VolumeSnapshot backed by r-drbd, [delete the data of retained volumes](volumes.md#delete-the-data), and wait for the Volumes and Snapshots to go.
 2. Delete the Pools.
 3. `kubectl delete -k deploy/base`; it deletes the CRDs too, so it comes last.
 4. The version annotations stay on the Nodes:

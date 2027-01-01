@@ -29,6 +29,42 @@ No other parameter exists; r-drbd has no per-volume tuning.
 Use `WaitForFirstConsumer` for local volumes, so the volume lands on the node the pod is scheduled to.
 Replicated volumes work with either binding mode.
 
+## Retained volumes
+
+`r-drbd-replicated` has `reclaimPolicy: Retain`: deleting its PVC leaves the PV `Released`, and the Volume and its replicas as they were, still taking Pool space.
+Nothing removes them until you do.
+
+    kubectl get pv
+
+### Use the data again
+
+Point the PV at a new claim, so no other claim can take it:
+
+    kubectl patch pv PV --type merge -p '{"spec":{"claimRef":{"namespace":"NAMESPACE","name":"CLAIM","uid":null,"resourceVersion":null}}}'
+
+Then create that claim with `volumeName: PV`, and the `storageClassName`, `accessModes`, `volumeMode` and size of the PV.
+
+### Delete the data
+
+This destroys every replica:
+
+    kubectl patch pv PV -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
+
+The PV, the Volume and the LVs then go.
+Do not delete the PV or the Volume by hand instead: `kubectl delete pv` on a retained PV leaves the Volume and its LVs behind.
+
+### A cluster installed before this policy
+
+A StorageClass cannot change its `reclaimPolicy`, so `kubectl apply -k` refuses the new one.
+Delete the class and apply again; claims and volumes stay:
+
+    kubectl delete storageclass r-drbd-replicated
+
+PVs that already exist keep `Delete`.
+To retain one:
+
+    kubectl patch pv PV -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+
 ## Pinning a PVC
 
 Two PVC annotations override placement:

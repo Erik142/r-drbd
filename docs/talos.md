@@ -28,18 +28,12 @@ config:
 ## Image
 
 Talos ships `lvm` and `xfsprogs` but not the other tools the agent calls, so it
-needs its own image target:
+needs its own image target, `--target talos` of the Containerfile.
+CI publishes it for `linux/amd64` and `linux/arm64` to
+`ghcr.io/erik142/r-drbd`:
 
-No build is published, so push your own. Use a tag per commit: the manifests
-pull `IfNotPresent`, and a reused tag leaves nodes on different builds.
-
-```sh
-tag=talos-$(git rev-parse --short HEAD)
-docker buildx build -f Containerfile --target talos \
-  --platform linux/amd64,linux/arm64 -t ghcr.io/<you>/r-drbd:$tag --push .
-```
-
-Set `newName` and `newTag` in `deploy/talos/kustomization.yaml` to match.
+- `talos-sha-<short commit>`: one build of main or of a release tag, never replaced.
+- `talos-latest`: the newest main build.
 
 ## Install
 
@@ -47,8 +41,40 @@ Set `newName` and `newTag` in `deploy/talos/kustomization.yaml` to match.
 kubectl apply -k deploy/talos
 ```
 
+`deploy/talos` follows `talos-latest` and pulls on every start.
+Nodes can then run different builds, and an agent restarted during a registry
+outage stays down, so pin a build before the cluster holds data.
+
 Talos has no shell, so skip the `lvcreate` step in [install.md](install.md) and
 let the agent build each Pool from blank disks (`spec.devices`).
+
+## Pin a build
+
+Once the CI run of a commit on main has passed its `publish` job, take its tag:
+
+```sh
+git fetch origin
+tag=talos-sha-$(git rev-parse origin/main | cut -c1-7)
+docker buildx imagetools inspect "ghcr.io/erik142/r-drbd:$tag"
+```
+
+The inspect fails until the tag is published.
+Then, in `deploy/talos/kustomization.yaml`, set `newTag` to that tag and remove
+the two `imagePullPolicy` patches, which leaves the `IfNotPresent` of
+`deploy/base`.
+Apply again.
+The CRDs and manifests come from your checkout, so check out the commit you pin.
+
+## Your own build
+
+To run a build that CI has not published, push your own under a tag per commit,
+and set `newName` and `newTag` in `deploy/talos/kustomization.yaml` to match:
+
+```sh
+tag=talos-$(git rev-parse --short HEAD)
+docker buildx build -f Containerfile --target talos \
+  --platform linux/amd64,linux/arm64 -t ghcr.io/<you>/r-drbd:$tag --push .
+```
 
 ## Known gap: host LVM and DRBD devices
 

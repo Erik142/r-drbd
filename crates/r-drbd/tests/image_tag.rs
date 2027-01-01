@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-const IMAGE: &str = "ghcr.io/epheo/r-drbd:";
+const IMAGE: &str = "ghcr.io/erik142/r-drbd:";
 
 /// Files that carry the pin. deploy/dev follows `latest` on purpose and
 /// the workflows produce the tags, so neither is listed.

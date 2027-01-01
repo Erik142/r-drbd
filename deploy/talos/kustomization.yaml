@@ -4,13 +4,18 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../base
-# No build of this image is published: push your own and set an immutable tag,
-# base pulls IfNotPresent.
+# talos-latest moves with main, so both pods pull on every start. To pin a
+# build, see docs/talos.md.
 images:
-  - name: ghcr.io/epheo/r-drbd
-    newName: ghcr.io/erik142/r-drbd
-    newTag: talos
+  - name: ghcr.io/erik142/r-drbd
+    newTag: talos-latest
 patches:
+  - target: {kind: Deployment, name: r-drbd-controller}
+    patch: |
+      - {op: replace, path: /spec/template/spec/containers/0/imagePullPolicy, value: Always}
+  - target: {kind: DaemonSet, name: r-drbd-agent}
+    patch: |
+      - {op: replace, path: /spec/template/spec/containers/0/imagePullPolicy, value: Always}
   - patch: |-
       apiVersion: apps/v1
       kind: DaemonSet

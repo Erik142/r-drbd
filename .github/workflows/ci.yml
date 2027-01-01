@@ -246,6 +246,63 @@ jobs:
           name: r-drbd-image
           path: ${{ runner.temp }}/r-drbd.tar
           retention-days: 3
+      # For hosts like Talos; the build stage is the one above.
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          target: talos
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=oci,dest=${{ runner.temp }}/talos-amd64.tar
+          cache-from: type=gha,scope=image
+      - uses: actions/upload-artifact@v7
+        with:
+          name: r-drbd-image-talos
+          path: ${{ runner.temp }}/talos-amd64.tar
+          retention-days: 3
+
+  # On an arm64 runner, so nothing compiles under emulation. Apart from
+  # image, whose end the VM lanes wait for.
+  image-arm64:
+    needs: changes
+    if: >-
+      needs.changes.outputs.checks == 'true' || needs.changes.outputs.host-suite == 'true'
+      || needs.changes.outputs.two-node == 'true' || needs.changes.outputs.chaos == 'true'
+      || needs.changes.outputs.faults == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=oci,dest=${{ runner.temp }}/arm64.tar
+          cache-from: type=gha,scope=image-arm64
+          cache-to: type=gha,scope=image-arm64,mode=max
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          target: talos
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=oci,dest=${{ runner.temp }}/talos-arm64.tar
+          cache-from: type=gha,scope=image-arm64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: r-drbd-image-arm64
+          path: |
+            ${{ runner.temp }}/arm64.tar
+            ${{ runner.temp }}/talos-arm64.tar
+          retention-days: 3
 
   # The disk the VM lanes boot, built once per MicroShift image and disk
   # recipe and published in GHCR, not the Actions cache: the cache can
@@ -461,7 +518,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, lint, advisories, build, envtest, image, vm-disk, host-suite, two-node, chaos, faults]
+    needs: [changes, lint, advisories, build, envtest, image, image-arm64, vm-disk, host-suite, two-node, chaos, faults]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -476,8 +533,8 @@ jobs:
             esac
           done
 
-  # Main and release tags ship the archive the lanes ran, once every lane
-  # passed: the image is never rebuilt on the way out.
+  # Main and release tags ship the builds of this run, once every lane
+  # passed: no image is rebuilt on the way out.
   publish:
     needs: ci-ok
     # Named status: a lane skipped upstream would skip this job as well.
@@ -489,38 +546,16 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: r-drbd-image
+          pattern: r-drbd-image*
+          merge-multiple: true
           path: ${{ runner.temp }}/in
       - env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ghcr.io/${{ github.repository_owner }}/r-drbd
         run: |
-          # Registry references are lowercase only; an owner need not be.
-          REPO=${REPO,,}
           skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
-          sha="docker://$REPO:sha-${GITHUB_SHA::7}"
-          # Nodes hold the first build of a sha tag for good, and a rebuild
-          # has another digest: a rerun or a release never replaces it.
-          # --all: the index as built, attestation included, digest unchanged.
-          if found=$(skopeo inspect --raw "$sha" 2>&1); then
-            echo "$sha is published already"
-          elif grep -q "manifest unknown" <<< "$found"; then
-            skopeo copy --all "oci-archive:$RUNNER_TEMP/in/r-drbd.tar" "$sha"
-          else
-            echo "$found"
-            exit 1
-          fi
-          case $GITHUB_REF in
-            refs/tags/*) skopeo copy --all "$sha" "docker://$REPO:$GITHUB_REF_NAME" ;;
-            refs/heads/main)
-              # The run of an older merge can end last.
-              head=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
-              if [ "$head" = "$GITHUB_SHA" ]; then
-                skopeo copy --all "$sha" "docker://$REPO:latest"
-              else
-                echo "main is at $head: latest is left to its run"
-              fi
-              ;;
-          esac
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          tools/ci/publish.sh "$RUNNER_TEMP/in"

@@ -19,7 +19,8 @@ provisioner: r-drbd.io
 parameters:
   tier: nvme
   replicas: "2"
-reclaimPolicy: Delete
+# Deleting a claim keeps the data; see docs/volumes.md to reclaim it.
+reclaimPolicy: Retain
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
 ---

@@ -5,13 +5,17 @@ kind: Kustomization
 resources:
   - ../../../deploy/base
 images:
-  - name: ghcr.io/epheo/r-drbd
+  - name: ghcr.io/erik142/r-drbd
     newName: localhost/r-drbd
     newTag: ci
 # The provisioner publishes a new Pool's capacity on its next poll, and the
 # first volume waits for it. The agents all start at once here, so the
-# rollout has nothing to hold back.
+# rollout has nothing to hold back. The lanes delete claims and wait for the
+# volumes to go, so no class retains.
 patches:
+  - target: {kind: StorageClass, name: r-drbd-replicated}
+    patch: |
+      - {op: replace, path: /reclaimPolicy, value: Delete}
   - target: {kind: Deployment, name: r-drbd-controller}
     patch: |
       - {op: replace, path: /spec/template/spec/containers/0/imagePullPolicy, value: Never}

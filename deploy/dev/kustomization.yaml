@@ -5,7 +5,7 @@ kind: Kustomization
 resources:
   - ../base
 images:
-  - name: ghcr.io/epheo/r-drbd
+  - name: ghcr.io/erik142/r-drbd
     newTag: latest
 patches:
   - target: {kind: Deployment, name: r-drbd-controller}

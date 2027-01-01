@@ -19,7 +19,7 @@ mkdir -p "$WORKDIR"
 # shellcheck source=cluster.sh
 . "$here/cluster.sh"
 
-REPO=ghcr.io/epheo/r-drbd
+REPO=ghcr.io/erik142/r-drbd
 published() { git -C "$here" rev-parse -q --verify "${1#sha-}^{commit}" >/dev/null && skopeo inspect "docker://$REPO:$1" >/dev/null 2>&1; }
 pinned_build() { # the last pin with an image: a release names its own before it exists
     local c tag
@@ -63,7 +63,16 @@ upgrade() {
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources: [../deploy/base]
-images: [{name: $REPO, newTag: $old}]
+# The manifests of an older build name upstream's image.
+images:
+  - {name: ghcr.io/epheo/r-drbd, newName: $REPO, newTag: $old}
+  - {name: $REPO, newTag: $old}
+# A class keeps its reclaimPolicy for good: as tools/ci/deploy, or the
+# upgrade is refused.
+patches:
+  - target: {kind: StorageClass, name: r-drbd-replicated}
+    patch: |
+      - {op: replace, path: /reclaimPolicy, value: Delete}
 EOF
     deploy "$WORKDIR/old/ci"
     pools_12

@@ -13,5 +13,5 @@ resources:
 # regenerates crds.yaml from the same commit; tests check both.
 # deploy/dev follows :latest instead.
 images:
-  - name: ghcr.io/epheo/r-drbd
-    newTag: v0.1.1
+  - name: ghcr.io/erik142/r-drbd
+    newTag: sha-3e900c2
