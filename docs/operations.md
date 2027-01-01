@@ -293,4 +293,5 @@ Nothing is removed or retagged; remove such an LV by hand once you no longer nee
 ## Upgrading r-drbd
 
 `kubectl apply -k deploy/base` of the new release: it carries the CRDs of that build.
+A cluster whose `r-drbd-replicated` class still says `Delete` must delete that class first, as `reclaimPolicy` is immutable: see [volumes.md](volumes.md#a-cluster-installed-before-this-policy).
 The agent DaemonSet rolls one node at a time, and goes on once the new agent has run for 30 s; DRBD devices stay up while an agent restarts.

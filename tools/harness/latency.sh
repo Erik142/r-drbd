@@ -19,6 +19,10 @@ if [ -z "${SNAPCLASS:-}" ]; then
   esac
 fi
 
+# The delete timings wait for the PV to go, which a Retain class never does.
+policy=$(k get sc "$CLASS" -o jsonpath='{.reclaimPolicy}')
+[ "$policy" = Delete ] || { echo "$CLASS has reclaimPolicy $policy; use a Delete class" >&2; exit 2; }
+
 now() { date +%s.%N; }
 since() { awk -v a="$1" -v b="$(now)" 'BEGIN{printf "%.1f", b-a}'; }
 

@@ -537,6 +537,10 @@ jobs:
   # passed: no image is rebuilt on the way out.
   publish:
     needs: ci-ok
+    # A branch and a tag push of one commit must not race over its sha tags.
+    concurrency:
+      group: publish-${{ github.sha }}
+      cancel-in-progress: false
     # Named status: a lane skipped upstream would skip this job as well.
     if: ${{ !cancelled() && github.event_name == 'push' && needs.ci-ok.result == 'success' }}
     # Its image carries skopeo.
