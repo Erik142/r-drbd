@@ -144,7 +144,7 @@ The agent runs on every node; it needs the module there.
 An agent that starts before the module serves the node without replication, records a `DrbdModuleMissing` Event on the Node, and restarts by itself within ten seconds of the module being loaded.
 So the order between KMM and r-drbd does not matter, and a node whose module arrives minutes after a reboot heals on its own.
 
-RHCOS has no `drbdadm`, so the agent sets the module's `usermode_helper` to `disabled`; nothing to configure.
+RHCOS has no `drbdadm`, so the kernel logs a failed `helper command` line per call; nothing to configure.
 
 Check:
 
@@ -255,4 +255,4 @@ The node settings can stay; deleting them reboots the pools again, and the devic
 | A node got PVs after step 2 outside LVM's own commands (a cloned disk) | They are not in the devices file; the host's LVM ignores them | `lvmdevices --adddev <device>` |
 | A single node cluster | Replicated classes never bind: the claim's Events say `1 more replica(s) ... needed; rejected: none (no pools)` | Use `r-drbd-local`; a single replica is a plain LV, no DRBD device |
 | Compact cluster, data on control plane nodes | Works; the agent tolerates every taint | Apply the master KubeletConfig too |
-| Kernel log lines `helper command: /sbin/drbdadm ... exit code` | The agent could not set `usermode_helper` (no write access to sysfs) | Harmless; check the agent log for the reason |
+| Kernel log lines `helper command: /sbin/drbdadm ... exit code` | The host has no `drbdadm` | Harmless: the call is how DRBD reports split brain |

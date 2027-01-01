@@ -7,9 +7,9 @@ On every node that runs the agent (by default, every node):
 - DRBD 9 kernel module loaded.
   drbd-utils is not needed on the host: the image carries its own.
   An agent that starts before the module is loaded serves the node without replication, records a `DrbdModuleMissing` Event on the Node, and restarts by itself within ten seconds of the module appearing.
-  r-drbd sets no DRBD handlers, so the kernel's calls to its helper (`/sbin/drbdadm` by default) do nothing for it.
-  When that helper does not exist on the host, the agent sets the module parameter `usermode_helper` to `disabled`, which ends the failed calls.
-  When a host drbd-utils provides it, the agent leaves it alone; set the module option `usermode_helper=disabled` yourself if the host runs no DRBD resources of its own.
+  r-drbd sets no DRBD handlers, but the kernel reports a split brain only as a call to its helper (`/sbin/drbdadm` by default).
+  Do not set the module option `usermode_helper=disabled`; the agent replaces that value at start with a path that does not exist.
+  A host without the helper logs a failed `helper command` line per call, which is harmless.
 
 On every node that stores data, also:
 
@@ -75,7 +75,7 @@ Host paths it writes:
 - `/etc/drbd.d/r-drbd.res`: the include for that directory.
 - `/var/lib/drbd`, `/run/drbd`: drbd-utils state and locks, shared with any host drbd-utils.
 - `/var/lib/kubelet/plugins/r-drbd.io/`: the CSI socket.
-- `/sys/module/drbd/parameters/usermode_helper`: set to `disabled` when the helper it names does not exist on the host.
+- `/sys/module/drbd/parameters/usermode_helper`: set to `/run/r-drbd/no-helper` when it is `disabled`.
 
 ## Install the manifests
 

@@ -300,7 +300,7 @@ async fn probe_tools(
 ) -> (node::Tools, Arc<tokio::sync::Notify>) {
     let tools = node::probe(exec.as_ref()).await;
     if tools.drbd_kernel.is_some() {
-        node::disable_dead_helper(exec.as_ref(), Path::new(node::HOST_ROOT)).await;
+        node::enable_helper_events(Path::new(node::HOST_ROOT));
     }
     let restart = Arc::new(tokio::sync::Notify::new());
     if tools.drbd_utils.is_some() && tools.drbd_kernel.is_none() {
