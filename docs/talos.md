@@ -15,8 +15,6 @@ machine:
   kernel:
     modules:
       - name: drbd
-        parameters:
-          - usermode_helper=disabled
       - name: drbd_transport_tcp
       - name: dm_thin_pool
 ---
