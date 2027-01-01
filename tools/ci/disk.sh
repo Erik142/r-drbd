@@ -54,8 +54,17 @@ exit 0
 '''
 EOF
 
-pm pull -q "$bib" >/dev/null
-pm pull -q "$image" >/dev/null
+# A registry CDN drops a blob now and then, and podman 4 gives up on it.
+pull() {
+    local try
+    for try in 1 2 3 4; do
+        pm pull -q "$1" >/dev/null && return
+        [ "$try" = 4 ] || sleep $((try * 15))
+    done
+    return 1
+}
+pull "$bib"
+pull "$image"
 echo "manifests.d in $image:"
 pm run --rm --entrypoint ls "$image" /usr/lib/microshift/manifests.d
 pm run --rm --privileged --security-opt label=type:unconfined_t \
