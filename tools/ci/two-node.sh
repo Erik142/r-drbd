@@ -27,7 +27,7 @@ pools_12
 # CHAOS=1 runs the fault tests on this cluster in place of the smoke checks.
 if [ -n "${CHAOS:-}" ]; then
     log "chaos tests"
-    export WORKDIR
+    export WORKDIR DISK
     (cd "$here/../.." && KUBECONFIG="$WORKDIR/kubeconfig" \
         R_DRBD_CHAOS_VM="$here/vm-exec.sh" R_DRBD_CHAOS_NS="$NS" R_DRBD_CHAOS_IMAGE="$UTIL" \
         cargo test --locked -p r-drbd --test chaos -- --ignored --test-threads=1 --nocapture)

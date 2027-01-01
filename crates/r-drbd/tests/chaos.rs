@@ -3,6 +3,17 @@
 //! `KUBECONFIG`, `WORKDIR`, `R_DRBD_CHAOS_VM` (the command that runs one on
 //! VM N), `R_DRBD_CHAOS_NS` and `R_DRBD_CHAOS_IMAGE` (present on the nodes).
 
+#[path = "chaos/ledger.rs"]
+mod ledger;
+#[path = "chaos/observe.rs"]
+mod observe;
+#[path = "chaos/partition.rs"]
+mod partition;
+#[path = "chaos/restart.rs"]
+mod restart;
+#[path = "chaos/storage.rs"]
+mod storage;
+
 use std::time::{Duration, Instant};
 
 use k8s_openapi::api::apps::v1::DaemonSet;
@@ -48,12 +59,17 @@ async fn on(node: &str, argv: &[&str]) -> String {
 /// A command to the QEMU monitor of a node's VM.
 async fn monitor(node: &str, command: &str) {
     let n = node.strip_prefix("node").expect("a node of the lane");
-    let status = Command::new(env("R_DRBD_CHAOS_VM"))
+    let out = Command::new(env("R_DRBD_CHAOS_VM"))
         .args(["monitor", n, command])
-        .status()
+        .output()
         .await
         .expect("run the monitor command");
-    assert!(status.success(), "{node}: monitor {command}");
+    // The monitor answers an unknown or refused command with "Error:".
+    let answer = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && !answer.contains("Error:"),
+        "{node}: monitor {command}: {answer}"
+    );
 }
 
 /// drbdsetup from the image, so it works with no agent running.
@@ -99,10 +115,8 @@ async fn marker(node: &str, vg: &str, volume: &str) -> String {
     on(node, &["sh", "-c", &script]).await
 }
 
-/// A claim and a pod on node1 that mounts it and runs `command`.
-async fn start_pod(client: &Client, namespace: &str, name: &str, command: &[&str]) {
+async fn create_claim(client: &Client, namespace: &str, name: &str) {
     let claims: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
-    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let claim = serde_json::from_value(json!({
         "apiVersion": "v1", "kind": "PersistentVolumeClaim",
         "metadata": {"name": name},
@@ -114,6 +128,12 @@ async fn start_pod(client: &Client, namespace: &str, name: &str, command: &[&str
         .create(&PostParams::default(), &claim)
         .await
         .expect("create the claim");
+}
+
+/// A claim and a pod on node1 that mounts it and runs `command`.
+async fn start_pod(client: &Client, namespace: &str, name: &str, command: &[&str]) {
+    create_claim(client, namespace, name).await;
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let pod = serde_json::from_value(json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": name},
@@ -330,6 +350,7 @@ async fn split_brain(claim: &str, found: Found) {
             "{node} after the resync"
         );
     }
+    ledger::delete_claim(&client, &env("R_DRBD_CHAOS_NS"), claim).await;
 }
 
 #[tokio::test]
@@ -373,6 +394,7 @@ async fn volume_is_not_ready_once_its_agents_are_silent() {
             .is_ok_and(|v| condition(&v, types::READY))
     })
     .await;
+    ledger::delete_claim(&client, &env("R_DRBD_CHAOS_NS"), "silent").await;
 }
 
 /// The node of the leading controller's pod.
@@ -525,4 +547,42 @@ async fn volume_survives_the_leaders_node_dying() {
         sums.push(on(node, &["sh", "-c", &script]).await);
     }
     assert_eq!(sums[0], sums[1], "the copies differ");
+    ledger::delete_claim(&client, &namespace, "kill").await;
+}
+
+#[test]
+fn ledger_finds_lost_writes_and_stalls() {
+    let acks = "1 a 1000000000\n2 a 2000000000\n3 a 7000000000\n";
+    // A torn record is not the write it starts like.
+    assert_eq!(ledger::lost(acks, "\n1 a\n\n2 \n3 a\n"), ["2 a"]);
+    assert_eq!(ledger::max_gap(acks), Duration::from_secs(5));
+}
+
+#[test]
+fn drbd_status_tells_who_could_write() {
+    let json = r#"[{"name": "pvc-1", "role": "Primary", "suspended": false,
+        "devices": [{"volume": 0, "disk-state": "UpToDate", "quorum": true}],
+        "connections": [{"name": "node2", "connection-state": "Connected"},
+                        {"name": "node3", "connection-state": "Connecting"}]}]"#;
+    let seen = observe::parse(json, "pvc-1").expect("the resource");
+    assert!(seen.writable());
+    assert_eq!(seen.connected, ["node2"]);
+    assert!(observe::parse(json, "pvc-2").is_none());
+    for (from, to) in [
+        ("Primary", "Secondary"),
+        ("\"quorum\": true", "\"quorum\": false"),
+        ("\"suspended\": false", "\"suspended\": true"),
+    ] {
+        let seen = observe::parse(&json.replace(from, to), "pvc-1").expect("the resource");
+        assert!(!seen.writable(), "{to}");
+    }
+}
+
+#[test]
+fn kernel_log_changes_are_those_of_the_volume() {
+    let log = "drbd pvc-1 node2: conn( Connected -> TearDown )\n\
+               drbd pvc-2 node2: conn( Connected -> TearDown )\n\
+               drbd pvc-1/0 drbd1000: disk( UpToDate -> Failed )\n\
+               drbd pvc-1/0 drbd1000 node2: pdsk( UpToDate -> DUnknown )";
+    assert_eq!(observe::changes(log, "pvc-1", &["conn", "disk"]).len(), 2);
 }

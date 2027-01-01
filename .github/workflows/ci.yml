@@ -380,7 +380,7 @@ jobs:
     needs: [changes, image, vm-disk]
     if: needs.changes.outputs.chaos == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       NODES: "3"
       WORKER_MEM: "3584"
